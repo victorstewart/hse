@@ -308,4 +308,15 @@ MTF_DEFINE_UTEST_PREPOST(cursor_reuse_test, reuse_across_kvs, kvs_setup, kvs_tea
     }
 }
 
+MTF_DEFINE_UTEST_PREPOST(
+    cursor_reuse_test,
+    reuse_unfiltered_after_filter,
+    kvs_setup_with_data,
+    kvs_teardown)
+{
+    ASSERT_EQ(1, count_keys(kvs_handle, NULL, "key2", NULL));
+    ASSERT_EQ(NUM_ENTRIES, count_keys(kvs_handle, NULL, NULL, NULL));
+    ASSERT_EQ(1, count_keys(kvs_handle, NULL, "key2", NULL));
+}
+
 MTF_END_UTEST_COLLECTION(cursor_reuse_test)

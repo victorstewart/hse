@@ -406,8 +406,11 @@ ikvs_curcache_cmp(struct curcache_entry *entry, uint64_t key, const void *prefix
     if (key != entry->ce_oldkey)
         return (key < entry->ce_oldkey) ? -1 : 1;
 
-    if (!prefix)
-        return 0;
+    /* Only an unfiltered cursor can serve an unfiltered scan: a restored cursor
+     * keeps its filter.
+     */
+    if (!prefix || !pfxlen)
+        return entry->ce_list->kci_pfxlen ? -1 : 0;
 
     return keycmp(prefix, pfxlen, entry->ce_list->kci_prefix, entry->ce_list->kci_pfxlen);
 }
