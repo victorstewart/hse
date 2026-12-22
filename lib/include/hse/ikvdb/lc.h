@@ -144,7 +144,8 @@ lc_cursor_seek(struct lc_cursor *lccur, const void *seek, size_t seeklen, struct
 
 /* MTF_MOCK */
 merr_t
-lc_cursor_update(struct lc_cursor *lccur, const void *key, size_t klen, uint64_t seqno);
+lc_cursor_update(struct lc_cursor *lccur, const void *key, size_t klen, uint64_t seqno,
+                 uintptr_t seqnoref);
 
 /* MTF_MOCK */
 struct element_source *

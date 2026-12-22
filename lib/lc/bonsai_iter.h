@@ -48,7 +48,8 @@ bonsai_iter_position(struct bonsai_iter *iter, const void *key, size_t klen);
 
 /* MTF_MOCK */
 void
-bonsai_iter_update(struct bonsai_iter *iter, uint64_t view_seq, uint64_t horizon_seq);
+bonsai_iter_update(struct bonsai_iter *iter, uint64_t view_seq, uint64_t horizon_seq,
+                   uintptr_t seqnoref);
 
 /* MTF_MOCK */
 void

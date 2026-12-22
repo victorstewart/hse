@@ -4,6 +4,7 @@
 
 tests = {
     'cursor_api_test': {},
+    'cursor_reuse_test': {},
     'error_api_test': {},
     'hse_api_test': {},
     'kvdb_api_test': {},

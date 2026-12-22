@@ -38,10 +38,12 @@ bonsai_iter_init(
 }
 
 void
-bonsai_iter_update(struct bonsai_iter *iter, uint64_t view_seq, uint64_t horizon_seq)
+bonsai_iter_update(struct bonsai_iter *iter, uint64_t view_seq, uint64_t horizon_seq,
+                   uintptr_t seqnoref)
 {
     iter->bi_seq_view = view_seq;
     iter->bi_seq_horizon = horizon_seq;
+    iter->bi_seqref = seqnoref;
 }
 
 void

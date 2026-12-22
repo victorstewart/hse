@@ -786,16 +786,16 @@ kvs_cursor_init(struct hse_kvs_cursor *cursor, struct kvdb_ctxn *ctxn)
 
     assert(cur->kci_c0cur);
 
+    uintptr_t seqnoref = ctxn ? kvdb_ctxn_get_seqnoref(ctxn) : 0;
     if (!cur->kci_lccur) {
         uint16_t skidx = c0_index(c0);
         int32_t tree_pfxlen = c0_get_pfx_len(c0);
-        uintptr_t seqnoref = ctxn ? kvdb_ctxn_get_seqnoref(ctxn) : 0;
 
         err = lc_cursor_create(
             lc, skidx, seqno, seqnoref, reverse, prefix, pfxlen, tree_pfxlen, summary,
             &cur->kci_lccur);
     } else {
-        err = lc_cursor_update(cur->kci_lccur, prefix, pfxlen, seqno);
+        err = lc_cursor_update(cur->kci_lccur, prefix, pfxlen, seqno, seqnoref);
     }
 
     if (ev(err))
@@ -837,8 +837,7 @@ kvs_cursor_init(struct hse_kvs_cursor *cursor, struct kvdb_ctxn *ctxn)
         memset(cur->kci_last_kbuf + cur->kci_pfxlen, 0xFF, HSE_KVS_KEY_LEN_MAX - cur->kci_pfxlen);
     }
 
-    if (cursor->kc_bind)
-        c0_cursor_bind_txn(cur->kci_c0cur, ctxn);
+    c0_cursor_bind_txn(cur->kci_c0cur, ctxn);
 
     err = kvs_cursor_bh_create(cursor);
 
@@ -930,7 +929,8 @@ kvs_cursor_update(struct hse_kvs_cursor *handle, struct kvdb_ctxn *ctxn, uint64_
 
     /* Update lc cursor */
     cursor->kci_err =
-        lc_cursor_update(cursor->kci_lccur, cursor->kci_last_kbuf, cursor->kci_last_klen, seqno);
+        lc_cursor_update(cursor->kci_lccur, cursor->kci_last_kbuf, cursor->kci_last_klen,
+                         seqno, ctxn ? kvdb_ctxn_get_seqnoref(ctxn) : 0);
     if (ev(cursor->kci_err))
         return cursor->kci_err;
 
@@ -964,8 +964,7 @@ kvs_cursor_update(struct hse_kvs_cursor *handle, struct kvdb_ctxn *ctxn, uint64_
      */
     cursor->kci_ptomb_set = 0;
 
-    if (handle->kc_bind)
-        c0_cursor_bind_txn(cursor->kci_c0cur, ctxn);
+    c0_cursor_bind_txn(cursor->kci_c0cur, ctxn);
 
     return 0;
 }

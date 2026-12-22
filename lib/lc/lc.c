@@ -1067,7 +1067,8 @@ lc_cursor_seek(struct lc_cursor *cur, const void *seek, size_t seeklen, struct k
 }
 
 merr_t
-lc_cursor_update(struct lc_cursor *cur, const void *key, size_t klen, uint64_t seqno)
+lc_cursor_update(struct lc_cursor *cur, const void *key, size_t klen, uint64_t seqno,
+                 uintptr_t seqnoref)
 {
     struct lc_impl *lc = cur->lcc_lc;
     int i;
@@ -1079,9 +1080,10 @@ lc_cursor_update(struct lc_cursor *cur, const void *key, size_t klen, uint64_t s
 
     cur->lcc_seq_view = seqno;
     cur->lcc_seq_horizon = lc_horizon_register(cur->lcc_lc, &cur->lcc_ib_cookie);
+    cur->lcc_seqnoref = seqnoref;
 
     for (i = 0; i < lc->lc_nsrc; i++)
-        bonsai_iter_update(&cur->lcc_it[i], cur->lcc_seq_view, cur->lcc_seq_horizon);
+        bonsai_iter_update(&cur->lcc_it[i], cur->lcc_seq_view, cur->lcc_seq_horizon, seqnoref);
 
     /* In order to maintain positional stability of a cursor, the calling layer will seek this
      * cursor to its last position before reading from it.
