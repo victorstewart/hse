@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright 2021 Micron Technology, Inc.
 
 tests = {
+    'crash_recovery_test': {},
     'cursor_api_test': {},
     'cursor_reuse_test': {},
     'error_api_test': {},

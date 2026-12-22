@@ -533,6 +533,21 @@ err_exit:
         ((struct wal_fileset *)wfset)->err = err;
 }
 
+/* The header is written and synced before the first record. A file with neither was opened just
+ * before a crash and never held any data, whatever its gen: the io threads switch to a new gen
+ * independently, so one can lag behind the others.
+ */
+static bool
+wal_file_is_blank(struct wal_file *wfile)
+{
+    const size_t len = WAL_FILE_HDR_LEN + PAGE_SIZE;
+
+    if (wal_file_size(wfile) < len)
+        return false;
+
+    return wfile->addr[0] == 0 && memcmp(wfile->addr, wfile->addr + 1, len - 1) == 0;
+}
+
 merr_t
 wal_fileset_replay(
     struct wal_fileset *wfset,
@@ -592,7 +607,7 @@ wal_fileset_replay(
             cur->addr, wfset->magic, wfset->version, &cur->close, &cur->soff, &cur->woff,
             &cur->info);
         if (err) {
-            if (cur->gen == maxgen && merr_errno(err) == ENODATA) {
+            if (merr_errno(err) == ENODATA && (cur->gen == maxgen || wal_file_is_blank(cur))) {
                 /* Can safely delete this empty file */
                 log_info(
                     "WAL replay: Discarding empty wal file, gen %lu fileid %u", cur->gen,
