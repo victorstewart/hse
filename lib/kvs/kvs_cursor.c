@@ -397,7 +397,7 @@ ikvs_curcache_timer_cb(ulong arg)
 static HSE_ALWAYS_INLINE uint64_t
 ikvs_curcache_key(const uint64_t gen, const bool reverse)
 {
-    return (gen << 63) | reverse;
+    return (gen << 1) | reverse;
 }
 
 static HSE_ALWAYS_INLINE int

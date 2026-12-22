@@ -279,4 +279,33 @@ MTF_DEFINE_UTEST_PREPOST(
     hse_kvdb_txn_free(kvdb_handle, txn);
 }
 
+MTF_DEFINE_UTEST_PREPOST(cursor_reuse_test, reuse_across_kvs, kvs_setup, kvs_teardown)
+{
+    static const char * const names[] = { "other0", "other1" };
+    struct hse_kvs *others[NELEM(names)];
+    hse_err_t err;
+    char first;
+
+    err = hse_kvs_put(kvs_handle, 0, NULL, "a", 1, "a", 1);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+    for (int i = 0; i < NELEM(names); i++) {
+        err = fxt_kvs_setup(kvdb_handle, names[i], 0, NULL, 0, NULL, &others[i]);
+        ASSERT_EQ(0, hse_err_to_errno(err));
+        err = hse_kvs_put(others[i], 0, NULL, i ? "c" : "b", 1, "v", 1);
+        ASSERT_EQ(0, hse_err_to_errno(err));
+    }
+
+    for (int i = 0; i < NELEM(names); i++) {
+        ASSERT_EQ(1, count_keys(kvs_handle, NULL, NULL, &first));
+        ASSERT_EQ('a', first);
+        ASSERT_EQ(1, count_keys(others[i], NULL, NULL, &first));
+        ASSERT_EQ('b' + i, first);
+    }
+
+    for (int i = 0; i < NELEM(names); i++) {
+        err = fxt_kvs_teardown(kvdb_handle, names[i], others[i]);
+        ASSERT_EQ(0, hse_err_to_errno(err));
+    }
+}
+
 MTF_END_UTEST_COLLECTION(cursor_reuse_test)
