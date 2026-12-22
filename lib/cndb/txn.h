@@ -73,4 +73,11 @@ cndb_txn_is_complete(struct cndb_txn *tx);
 void
 cndb_txn_cnt_get(struct cndb_txn *tx, uint16_t *add_cnt, uint16_t *del_cnt);
 
+void
+cndb_txn_limits_get(
+    struct cndb_txn *tx,
+    uint64_t *seqno,
+    uint64_t *ingestid,
+    uint64_t *txhorizon);
+
 #endif

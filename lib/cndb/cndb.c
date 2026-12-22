@@ -397,6 +397,26 @@ out:
     return err;
 }
 
+/* WAL replay skips everything at or below these limits, so a transaction may raise them only
+ * once its kvsets are part of the KVDB. An ingest that was interrupted and rolled back must
+ * leave them alone: its mutations exist only in the WAL.
+ */
+static void
+cndb_txn_limits_raise(struct cndb *cndb, struct cndb_txn *tx)
+{
+    uint64_t seqno, ingestid, txhorizon;
+
+    cndb_txn_limits_get(tx, &seqno, &ingestid, &txhorizon);
+
+    cndb->seqno_max = seqno > cndb->seqno_max ? seqno : cndb->seqno_max;
+
+    if (ingestid != CNDB_INVAL_INGESTID)
+        cndb->ingestid_max = ingestid > cndb->ingestid_max ? ingestid : cndb->ingestid_max;
+
+    if (txhorizon != CNDB_INVAL_HORIZON)
+        cndb->txhorizon_max = txhorizon > cndb->txhorizon_max ? txhorizon : cndb->txhorizon_max;
+}
+
 static merr_t
 cndb_record_txstart_inner(
     struct cndb *cndb,
@@ -438,14 +458,6 @@ cndb_record_txstart_inner(
         if (ev(err))
             goto out;
     }
-
-    cndb->seqno_max = seqno > cndb->seqno_max ? seqno : cndb->seqno_max;
-
-    if (ingestid != CNDB_INVAL_INGESTID)
-        cndb->ingestid_max = ingestid > cndb->ingestid_max ? ingestid : cndb->ingestid_max;
-
-    if (txhorizon != CNDB_INVAL_HORIZON)
-        cndb->txhorizon_max = txhorizon > cndb->txhorizon_max ? txhorizon : cndb->txhorizon_max;
 
 out:
     mutex_unlock(&cndb->mutex);
@@ -725,6 +737,9 @@ cndb_record_kvset_ack_cmn(struct cndb *cndb, struct cndb_txn *tx, uint ack_type,
     if (ack_type == CNDB_ACK_TYPE_ADD && cndb_txn_can_rollforward(tx))
         err = cndb_txn_apply(tx, &process_finished_add_txn_cb, cndb);
 
+    if (cndb_txn_can_rollforward(tx))
+        cndb_txn_limits_raise(cndb, tx);
+
     if (cndb_txn_is_complete(tx)) {
         if (ack_type == CNDB_ACK_TYPE_DEL)
             err = cndb_txn_apply(tx, &process_finished_del_txn_cb, cndb);
@@ -916,9 +931,11 @@ cndb_compact(struct cndb *cndb)
     map_iter_init(&txiter, cndb->tx_map);
 
     while (map_iter_next(&txiter, &txid, (uintptr_t *)&tx)) {
+        uint64_t seqno, ingestid, txhorizon;
         uint16_t add_cnt, del_cnt;
 
         cndb_txn_cnt_get(tx, &add_cnt, &del_cnt);
+        cndb_txn_limits_get(tx, &seqno, &ingestid, &txhorizon);
 
         if (cndb_txn_can_rollforward(tx)) {
             add_cnt = 0;
@@ -926,8 +943,7 @@ cndb_compact(struct cndb *cndb)
         }
 
         err = cndb_omf_txstart_write(
-            cndb->mdc, txid, cndb->seqno_max, cndb->ingestid_max, cndb->txhorizon_max, add_cnt,
-            del_cnt);
+            cndb->mdc, txid, seqno, ingestid, txhorizon, add_cnt, del_cnt);
         if (ev(err))
             return err;
 
@@ -1374,6 +1390,9 @@ cndb_replay(struct cndb *cndb, uint64_t *seqno, uint64_t *ingestid, uint64_t *tx
         err = cndb_txn_apply(tx, &recover_incomplete_txn_cb, &rctx);
         if (!err && rctx.is_rollback && cndb->allow_writes)
             err = cndb_omf_nak_write(cndb->mdc, txid);
+
+        if (!rctx.is_rollback)
+            cndb_txn_limits_raise(cndb, tx);
 
         map_remove(cndb->tx_map, cndb_txn_txid_get(tx), NULL);
         cndb_txn_destroy(tx);

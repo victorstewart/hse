@@ -279,3 +279,15 @@ cndb_txn_cnt_get(struct cndb_txn *tx, uint16_t *add_cnt, uint16_t *del_cnt)
     *add_cnt = tx->add_cnt;
     *del_cnt = tx->del_cnt;
 }
+
+void
+cndb_txn_limits_get(
+    struct cndb_txn *tx,
+    uint64_t *seqno,
+    uint64_t *ingestid,
+    uint64_t *txhorizon)
+{
+    *seqno = tx->seqno;
+    *ingestid = tx->ingestid;
+    *txhorizon = tx->txhorizon;
+}

@@ -572,6 +572,78 @@ MTF_DEFINE_UTEST_PREPOST(cndb_test, rollback, test_pre, test_post)
     ASSERT_EQ(1, g_cb_ctr); /* Only one kvset needs to be instantiated */
 }
 
+/* An ingest that did not finish must not raise the limits below which WAL replay skips records.
+ */
+static void
+unfinished_ingest(struct mtf_test_info *lcl_ti, bool compact, bool nak)
+{
+    merr_t err;
+    void *c1, *c2;
+    struct cndb_txn *tx;
+    uint64_t kvsetid[3];
+    struct mpool *mp = (void *)-1;
+    uint64_t seqno, ingestid, txhorizon;
+    struct kvdb_rparams rp = kvdb_rparams_defaults();
+    struct t_kvset k = { .nid = 0, .kb = BLKS(1, 2), .vb = BLKS(10, 20) };
+
+    err = cndb_record_txstart(cndb, 100, 5, 90, 1, 0, &tx);
+    ASSERT_EQ(0, err);
+    c1 = kvset_add(cndb, tx, 1, k, &kvsetid[0]);
+    ASSERT_NE(NULL, c1);
+    err = cndb_record_kvset_add_ack(cndb, tx, c1);
+    ASSERT_EQ(0, err);
+
+    err = cndb_record_txstart(cndb, 200, 6, 190, 2, 0, &tx);
+    ASSERT_EQ(0, err);
+    c1 = kvset_add(cndb, tx, 2, k, &kvsetid[1]);
+    ASSERT_NE(NULL, c1);
+    c2 = kvset_add(cndb, tx, 2, k, &kvsetid[2]);
+    ASSERT_NE(NULL, c2);
+    err = cndb_record_kvset_add_ack(cndb, tx, c1);
+    ASSERT_EQ(0, err);
+
+    if (compact) {
+        err = cndb_compact(cndb);
+        ASSERT_EQ(0, err);
+    }
+
+    if (nak) {
+        err = cndb_record_nak(cndb, tx);
+        ASSERT_EQ(0, err);
+    }
+
+    /* The first replay rolls back the ingest, the second one finds its NAK record. */
+    for (int i = 0; i < 2; i++) {
+        err = cndb_close(cndb);
+        ASSERT_EQ(0, err);
+
+        err = cndb_open(mp, 0, 0, &rp, &cndb);
+        ASSERT_EQ(0, err);
+
+        err = cndb_replay(cndb, &seqno, &ingestid, &txhorizon);
+        ASSERT_EQ(0, err);
+
+        ASSERT_EQ(100, seqno);
+        ASSERT_EQ(5, ingestid);
+        ASSERT_EQ(90, txhorizon);
+    }
+}
+
+MTF_DEFINE_UTEST_PREPOST(cndb_test, unfinished_ingest_limits, test_pre, test_post)
+{
+    unfinished_ingest(lcl_ti, false, false);
+}
+
+MTF_DEFINE_UTEST_PREPOST(cndb_test, unfinished_ingest_limits_compacted, test_pre, test_post)
+{
+    unfinished_ingest(lcl_ti, true, false);
+}
+
+MTF_DEFINE_UTEST_PREPOST(cndb_test, unfinished_ingest_limits_nak, test_pre, test_post)
+{
+    unfinished_ingest(lcl_ti, true, true);
+}
+
 static merr_t
 assert_two_kvsets(void *ctx, struct kvset_meta *km, uint64_t kvsetid)
 {
