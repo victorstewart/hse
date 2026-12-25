@@ -1916,15 +1916,25 @@ struct kblk_reader {
     uint16_t kr_next_blk_idx;
 };
 
+/* Number of buffers per vblock reader.  One buffer is active, and the others are
+ * for read ahead.  The work queue handles one read per reader at a time.
+ */
+#define VR_BUFC_WORKQ 2
+#define VR_BUFC_MBIO  5
+
 struct vr_buf {
     void *data;
     uint idx; /* current vblock index tracked by buffer */
     uint off;
     uint len;
+    struct mpool_mbio_tag tag;
 };
 
 /* A vblock reader is allocated per vgroup. Due to readahead, each buffer
  * must maintain its own vbidx to handle vblock transitions within a vgroup.
+ *
+ * The buffers are used in turn.  The @vr_requested buffers after the active one
+ * hold, or will hold, consecutive ranges of the vgroup.
  */
 struct vblk_reader {
     struct work_struct work;
@@ -1940,10 +1950,12 @@ struct vblk_reader {
     uint vr_mblk_dstart;
     uint vr_mblk_dlen;
     /* buffer */
-    struct vr_buf vr_buf[2];
+    struct vr_buf vr_buf[VR_BUFC_MBIO];
+    uint vr_bufc;
     uint vr_buf_sz;
-    uint vr_active; /* index of vr_buf[] that has data */
-    bool vr_requested;
+    uint vr_active;    /* index of vr_buf[] that has data */
+    uint vr_requested; /* number of reads started, but not waited for */
+    uint vr_vlen_max;  /* longest value requested so far */
     bool vr_read_ahead;
     bool asyncio;
 };
@@ -2001,6 +2013,7 @@ struct kvset_iterator {
     struct kblk_reader kreader;   /* kb work buffer */
     struct vblk_reader *vreaders; /* vb work buffer */
     struct workqueue_struct *workq;
+    struct mpool_mbio *mbio; /* for vreaders, NULL to use workq */
 
     struct kblk_reader ptreader; /* kb work buffer for ptombs */
 
@@ -2253,7 +2266,7 @@ vr_read_work(struct work_struct *rock)
     struct vblk_reader *vr = container_of(rock, struct vblk_reader, work);
     struct iovec iov;
     merr_t err;
-    int empty = !vr->vr_active;
+    int empty = vr->asyncio ? !vr->vr_active : 0;
     size_t vblk_offset;
 
     iov.iov_base = vr->vr_buf[empty].data;
@@ -2283,13 +2296,15 @@ done:
 
 static bool
 vr_start_read(
+    struct kvset_iterator *iter,
     struct vblk_reader *vr,
     uint vbidx,
-    uint vboff,
-    struct workqueue_struct *workq,
-    struct kvset *ks)
+    uint vboff)
 {
+    struct kvset *ks = iter->ks;
     bool success HSE_MAYBE_UNUSED;
+
+    assert(vr->vr_requested < max(vr->vr_bufc - 1, 1u));
 
     /* update mblock properties */
     assert(lvx2vbd(ks, vbidx));
@@ -2308,18 +2323,77 @@ vr_start_read(
     if (vr->vr_io_len > vr->vr_buf_sz)
         vr->vr_io_len = vr->vr_buf_sz;
 
+    vr->vr_requested++;
+
+    if (iter->mbio) {
+        struct vr_buf *buf;
+        struct iovec iov;
+        merr_t err;
+
+        buf = &vr->vr_buf[(vr->vr_active + vr->vr_requested) % vr->vr_bufc];
+        buf->idx = vbidx;
+        buf->off = vr->vr_io_offset;
+        buf->len = vr->vr_io_len;
+
+        iov.iov_base = buf->data;
+        iov.iov_len = buf->len;
+
+        /* Report an error to whoever needs the data. */
+        err = mpool_mbio_read(
+            iter->mbio, vr->vr_mbid, &iov, 1, vr->vr_io_offset + vr->vr_mblk_dstart, &buf->tag);
+        if (ev(err))
+            buf->tag.err = err;
+
+        return true;
+    }
+
     assert(!vr->mbio.pending);
     vr->mbio.pending = 1;
 
     INIT_WORK(&vr->work, vr_read_work);
     if (vr->asyncio) {
-        success = queue_work(workq, &vr->work);
+        success = queue_work(iter->workq, &vr->work);
         assert(success);
     } else {
         vr_read_work(&vr->work);
     }
 
     return true;
+}
+
+/* Wait for the oldest read that was started, and make its buffer active. */
+static merr_t
+vr_wait_read(
+    struct kvset_iterator *iter,
+    struct vblk_reader *vr,
+    struct cn_merge_stats_ops *wait,
+    struct cn_merge_stats_ops *read)
+{
+    const uint next = (vr->vr_active + 1) % vr->vr_bufc;
+    struct vr_buf *buf = &vr->vr_buf[next];
+    merr_t err;
+
+    assert(vr->vr_requested > 0);
+    vr->vr_requested--;
+
+    if (iter->mbio) {
+        const uint64_t tstart = wait && buf->tag.pending > 0 ? get_time_ns() : 0;
+
+        err = mpool_mbio_wait(iter->mbio, &buf->tag);
+        if (tstart)
+            count_ops(wait, 1, 0, get_time_ns() - tstart);
+    } else {
+        err = mbio_wait(&vr->mbio, wait);
+    }
+    if (ev(err))
+        return err;
+
+    vr->vr_active = next;
+
+    if (read)
+        count_ops(read, 1, buf->len, 0);
+
+    return 0;
 }
 
 static HSE_ALWAYS_INLINE bool
@@ -2343,7 +2417,9 @@ kvset_iter_free_buffers(struct kvset_iterator *iter, struct kblk_reader *kr)
     if (iter->vreaders) {
         uint32_t nvgroups = kvset_get_vgroups(iter->ks);
         for (i = 0; i < nvgroups; i++)
-            vlb_free(iter->vreaders[i].vr_buf[0].data, iter->vreaders[i].vr_buf_sz * 2);
+            vlb_free(
+                iter->vreaders[i].vr_buf[0].data,
+                iter->vreaders[i].vr_buf_sz * iter->vreaders[i].vr_bufc);
         free(iter->vreaders);
         iter->vreaders = 0;
     }
@@ -2453,6 +2529,15 @@ kvset_iter_enable_mblock_read(struct kvset_iterator *iter)
     iter->vreaders = NULL;
     nvgroups = kvset_get_vgroups(iter->ks);
     if (nvgroups > 0) {
+        uint32_t bufc = iter->asyncio ? VR_BUFC_WORKQ : 1;
+
+        if (iter->asyncio) {
+            iter->mbio = mpool_mbio_create(
+                iter->ks->ks_mp, min_t(uint32_t, nvgroups * (VR_BUFC_MBIO - 1), 64));
+            if (iter->mbio)
+                bufc = clamp_t(uint32_t, VLB_ALLOCSZ_MAX / vr_buf_sz, 2, VR_BUFC_MBIO);
+        }
+
         iter->vreaders = calloc(nvgroups, sizeof(*iter->vreaders));
         if (ev(!iter->vreaders))
             goto nomem;
@@ -2461,23 +2546,19 @@ kvset_iter_enable_mblock_read(struct kvset_iterator *iter)
 
             mbio_init(&vr->mbio, "vrmbio");
 
-            mem = vlb_alloc(vr_buf_sz * 2);
+            mem = vlb_alloc(vr_buf_sz * bufc);
             if (ev(!mem))
                 goto nomem;
 
-            vr->vr_buf[0].data = mem;
-            vr->vr_buf[0].off = 0;
-            vr->vr_buf[0].len = 0;
-            vr->vr_buf[0].idx = UINT_MAX;
-
-            vr->asyncio = iter->asyncio;
-            if (iter->asyncio) {
-                vr->vr_buf[1].data = mem + vr_buf_sz;
-                vr->vr_buf[1].off = 0;
-                vr->vr_buf[1].len = 0;
-                vr->vr_buf[1].idx = UINT_MAX;
+            for (uint32_t j = 0; j < bufc; j++) {
+                vr->vr_buf[j].data = mem + vr_buf_sz * j;
+                vr->vr_buf[j].off = 0;
+                vr->vr_buf[j].len = 0;
+                vr->vr_buf[j].idx = UINT_MAX;
             }
 
+            vr->asyncio = iter->asyncio;
+            vr->vr_bufc = bufc;
             vr->vr_active = 0;
             vr->vr_buf_sz = vr_buf_sz;
 
@@ -2512,7 +2593,7 @@ kvset_iter_mblock_read_start(struct kvset_iterator *iter)
     if (iter->ks->ks_st.kst_vblks) {
         struct vblk_reader *vr = &iter->vreaders[0];
 
-        vr->vr_requested = vr_start_read(vr, 0, 0, iter->workq, iter->ks);
+        vr_start_read(iter, vr, 0, 0);
     }
 }
 
@@ -2608,6 +2689,7 @@ err_exit2:
     kvset_iter_free_buffers(iter, &iter->kreader);
 
 err_exit1:
+    mpool_mbio_destroy(iter->mbio);
     kmem_cache_free(kvset_iter_cache, iter);
     return err;
 }
@@ -3276,6 +3358,7 @@ kvset_iter_get_valptr_read(
     struct vblk_reader *vr;
     struct vr_buf *active;
     struct cn_merge_stats *ms = iter->stats;
+    bool started HSE_MAYBE_UNUSED;
 
     assert(vbidx < iter->ks->ks_st.kst_vblks);
 
@@ -3289,27 +3372,25 @@ kvset_iter_get_valptr_read(
         return merr(EBUG);
     }
 
+    vr->vr_vlen_max = max(vr->vr_vlen_max, vlen);
+
     active = &vr->vr_buf[vr->vr_active];
 
     if (vr_have_data(active, vbidx, vboff, vlen))
         goto have_data;
 
-    if (vr->vr_requested) {
+    while (vr->vr_requested > 0) {
         assert(vr->asyncio);
         /* wait for previous read to finish */
-        err = mbio_wait(&vr->mbio, ms ? &ms->ms_vblk_read1_wait : 0);
-        vr->vr_requested = false;
+        err = vr_wait_read(
+            iter, vr, ms ? &ms->ms_vblk_read1_wait : NULL, ms ? &ms->ms_vblk_read1 : NULL);
         if (ev(err))
             return err;
 
-        vr->vr_active = !vr->vr_active;
         active = &vr->vr_buf[vr->vr_active];
 
-        if (ms)
-            count_ops(&ms->ms_vblk_read1, 1, active->len, 0);
-
-        /* Check if previous read satisfied our need. If not, then
-         * read ahead guessed wrong and we need to start a new one
+        /* Check if a previous read satisfied our need. If none did,
+         * then read ahead guessed wrong and we need to start a new one
          * with the correct parameters.  This also happens when a
          * value spans two read buffers.
          */
@@ -3320,20 +3401,15 @@ kvset_iter_get_valptr_read(
         ev(1);
     }
 
-    vr->vr_requested = vr_start_read(vr, vbidx, vboff, iter->workq, iter->ks);
-    assert(vr->vr_requested);
+    started = vr_start_read(iter, vr, vbidx, vboff);
+    assert(started);
     vr->vr_read_ahead = true;
-    err = mbio_wait(&vr->mbio, ms ? &ms->ms_vblk_read2_wait : 0);
-    vr->vr_requested = false;
+    err = vr_wait_read(
+        iter, vr, ms ? &ms->ms_vblk_read2_wait : NULL, ms ? &ms->ms_vblk_read2 : NULL);
     if (ev(err))
         return err;
-    if (vr->asyncio)
-        vr->vr_active = !vr->vr_active;
     active = &vr->vr_buf[vr->vr_active];
     assert(vr_have_data(active, vbidx, vboff, vlen));
-
-    if (ms)
-        count_ops(&ms->ms_vblk_read2, 1, active->len, 0);
 
 have_data:
 
@@ -3341,9 +3417,10 @@ have_data:
         goto skip_read_ahead;
 
     /* Vblock read ahead logic:
-     * If 1) read ahead is enabled, and 2) a read has not been requested,
-     * and 3) we're part way (1/16-th) through the current buffer, then
-     * start the next read. If the request is beyond the vblock, increment
+     * If 1) read ahead is enabled, and 2) a buffer is unused, and 3) we're
+     * part way (1/64-th) through the current buffer, or reads are in progress
+     * already, then start the next read, which follows the last one that was
+     * started.  If the request is beyond the vblock, increment
      * the vblock index and reset the offset. If the updated index is
      * greater than the number of vblocks or the target vblock has a
      * different vgroup index, we disable read ahead. If for some reason
@@ -3351,11 +3428,14 @@ have_data:
      * request, then we re-enable read ahead (see above where vr_read_ahead
      * is set to true).
      */
-    if (vr->vr_read_ahead && !vr->vr_requested && vboff - active->off > active->len / 64) {
+    while (vr->vr_read_ahead && vr->vr_requested < vr->vr_bufc - 1 &&
+           (vr->vr_requested > 0 || vboff - active->off > active->len / 64)) {
+        const struct vr_buf *last;
+        uint off, overlap;
 
-        uint off;
-
-        off = active->off + active->len;
+        last = &vr->vr_buf[(vr->vr_active + vr->vr_requested) % vr->vr_bufc];
+        off = last->off + last->len;
+        vbidx = last->idx;
 
         if (off >= vr->vr_mblk_dlen) {
             const struct vblock_desc *ra_vbd;
@@ -3375,17 +3455,17 @@ have_data:
             }
         }
 
-        if (off > PAGE_SIZE) {
-            /* [HSE_REVISIT] SBUSWNF-3614: adjust this
-             * backoff based on max (average?) value size
-             * that will be read on this code path from
-             * this vblock.
-             */
-            off -= PAGE_SIZE;
-        }
+        /* Let the buffers overlap, such that a value which starts near the end
+         * of one buffer is complete in the next one.  The limit ensures that
+         * each read makes progress.
+         */
+        overlap = PAGE_SIZE;
+        if (iter->mbio)
+            overlap = min_t(uint, PAGE_ALIGN(vr->vr_vlen_max), PAGE_ALIGN(vr->vr_buf_sz / 2));
+        if (off > overlap)
+            off -= overlap;
 
-        vr->vr_requested = vr_start_read(vr, vbidx, off, iter->workq, iter->ks);
-        if (!vr->vr_requested)
+        if (!vr_start_read(iter, vr, vbidx, off))
             vr->vr_read_ahead = false;
     }
 
@@ -3519,7 +3599,9 @@ kvset_iter_release(struct kv_iterator *handle)
             err = mbio_wait(&iter->ptreader.mbio, 0);
             ev(err);
         }
-        if (iter->vreaders) {
+        mpool_mbio_destroy(iter->mbio);
+
+        if (iter->vreaders && !iter->mbio) {
             const uint32_t nvgroups = kvset_get_vgroups(iter->ks);
 
             for (uint32_t i = 0; i < nvgroups; i++) {

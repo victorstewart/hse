@@ -38,12 +38,22 @@
 
 #define WBUF_LEN_MAX ((1024 * 1024) + VBLOCK_FOOTER_LEN)
 
+/* Number of write buffers with asynchronous I/O.  One buffer is filled while the
+ * others are written.
+ */
+#define WBUF_CNT_ASYNC 5
+
 /**
  * struct vblock_builder - create vblocks from a stream of values
  * @mp:        mpool handle
  * @pc:        performance counters
  * @vblk_list: list of vblocks
- * @wbuf:      write buffer
+ * @mbio:      asynchronous I/O context, NULL to write synchronously
+ * @wbufv:     vector of write buffers
+ * @wbufc:     number of write buffers
+ * @wbufx:     index of @wbuf in @wbufv
+ * @tagv:      state of the write of each buffer
+ * @wbuf:      current write buffer
  * @wbuf_off:  offset of next unused byte in write buffer
  * @wbuf_len:  length of next write to media
  * @vblk_off:  offset of next unused byte in vblock
@@ -59,8 +69,10 @@
  * size, and is <= WBUF_LEN_MAX.
  *
  * The vblock builder creates as many vblocks as needed to store the values.
- * The write buffer is allocated once when the builder is created, and is
- * reused between vblocks.  The following logic explains how the vlbock
+ * The write buffers are allocated once when the builder is created, and are
+ * reused between vblocks.  With asynchronous I/O, writing @wbuf only starts the
+ * write and makes the next buffer current, after waiting for the write that
+ * used that buffer before.  The following logic explains how the vlbock
  * builder state is managed as new values are added.
  *
  * When a new value is given to the vblock builder:
@@ -96,6 +108,11 @@ struct vblock_builder {
     uint64_t blkid;
     uint32_t max_size;
     off_t vblk_off;
+    struct mpool_mbio *mbio;
+    void *wbufv;
+    uint32_t wbufc;
+    uint32_t wbufx;
+    struct mpool_mbio_tag tagv[WBUF_CNT_ASYNC];
     void *wbuf;
     off_t wbuf_off;
     unsigned int wbuf_len;
@@ -195,7 +212,16 @@ vblock_write(struct vblock_builder *bld)
      */
     tstart = get_time_ns();
 
-    err = mpool_mblock_write(bld->mp, bld->blkid, &iov, 1);
+    if (bld->mbio) {
+        err = mpool_mbio_write(bld->mbio, bld->blkid, &iov, 1, &bld->tagv[bld->wbufx]);
+        if (!err) {
+            bld->wbufx = (bld->wbufx + 1) % bld->wbufc;
+            bld->wbuf = bld->wbufv + bld->wbufx * WBUF_LEN_MAX;
+            err = mpool_mbio_wait(bld->mbio, &bld->tagv[bld->wbufx]);
+        }
+    } else {
+        err = mpool_mblock_write(bld->mp, bld->blkid, &iov, 1);
+    }
 
     if (stats)
         count_ops(&stats->ms_vblk_write, 1, iov.iov_len, get_time_ns() - tstart);
@@ -264,6 +290,24 @@ vblock_finish(struct vblock_builder *bld, const struct key_obj *max_kobj)
     return err;
 }
 
+/* Wait for all writes that are in progress. */
+static merr_t
+vblock_wait(struct vblock_builder *bld)
+{
+    merr_t err = 0;
+
+    if (!bld->mbio)
+        return 0;
+
+    for (uint32_t i = 0; i < bld->wbufc; i++) {
+        merr_t err2 = mpool_mbio_wait(bld->mbio, &bld->tagv[i]);
+
+        err = err ?: err2;
+    }
+
+    return err;
+}
+
 /* Create a vblock builder */
 merr_t
 vbb_create(
@@ -275,31 +319,43 @@ vbb_create(
     struct mpool_mclass_props props;
     struct mclass_policy *policy;
     struct vblock_builder *bld;
-    void *wbuf;
+    struct mpool_mbio *mbio;
+    uint32_t wbufc;
+    void *wbufv;
     merr_t err;
 
     assert(builder_out);
 
-    wbuf = vlb_alloc(WBUF_LEN_MAX + sizeof(*bld));
-    if (ev(!wbuf))
-        return merr(ENOMEM);
+    mbio = mpool_mbio_create(cn_get_mpool(cn), WBUF_CNT_ASYNC);
+    wbufc = mbio ? WBUF_CNT_ASYNC : 1;
 
-    bld = wbuf + WBUF_LEN_MAX;
+    wbufv = vlb_alloc(wbufc * WBUF_LEN_MAX + sizeof(*bld));
+    if (ev(!wbufv)) {
+        mpool_mbio_destroy(mbio);
+        return merr(ENOMEM);
+    }
+
+    bld = wbufv + wbufc * WBUF_LEN_MAX;
 
     memset(bld, 0, sizeof(*bld));
+    bld->mbio = mbio;
+    bld->wbufv = wbufv;
+    bld->wbufc = wbufc;
     bld->cn = cn;
     bld->pc = pc;
     bld->mp = cn_get_mpool(cn);
     bld->vgroup = vgroup;
     bld->agegroup = HSE_MPOLICY_AGE_LEAF;
-    bld->wbuf = wbuf;
+    bld->wbuf = wbufv;
 
     policy = cn_get_mclass_policy(bld->cn);
 
     err = mpool_mclass_props_get(
         bld->mp, policy->mc_table[bld->agegroup][HSE_MPOLICY_DTYPE_VALUE], &props);
-    if (err)
+    if (err) {
+        vbb_destroy(bld);
         return err;
+    }
 
     bld->max_size = props.mc_mblocksz;
 
@@ -315,10 +371,13 @@ vbb_destroy(struct vblock_builder *bld)
     if (ev(!bld))
         return;
 
+    /* A write must not land in an mblock after the mblock is deleted. */
+    mpool_mbio_destroy(bld->mbio);
+
     delete_mblocks(bld->mp, &bld->vblk_list);
     blk_list_free(&bld->vblk_list);
 
-    vlb_free(bld->wbuf, WBUF_LEN_MAX + sizeof(*bld));
+    vlb_free(bld->wbufv, bld->wbufc * WBUF_LEN_MAX + sizeof(*bld));
 }
 
 /* Add a value to vblock.  Create new vblock if needed. */
@@ -407,6 +466,10 @@ vbb_finish(struct vblock_builder *bld, struct blk_list *vblks, const struct key_
     bld->destruct = true;
 
     err = vblock_finish(bld, max_kobj);
+    if (ev(err))
+        return err;
+
+    err = vblock_wait(bld);
     if (ev(err))
         return err;
 

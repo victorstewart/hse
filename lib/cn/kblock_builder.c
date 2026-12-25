@@ -175,9 +175,13 @@ available_pgc(struct curr_kblock *kblk)
  * @curr: the kblock currently being built
  * @finished: mark builder as finished (end of life)
  * @max_size: Maximum mblock size of all configured media classes.
+ * @mbio: asynchronous I/O context, NULL to write synchronously
+ * @tag: state of the asynchronous writes of the current kblock
  */
 struct kblock_builder {
     struct mpool *mp;
+    struct mpool_mbio *mbio;
+    struct mpool_mbio_tag tag;
     struct cn *cn;
     struct kvs_rparams *rp;
     struct kvs_cparams *cp;
@@ -192,6 +196,18 @@ struct kblock_builder {
     uint pt_max_pgc;
     uint32_t max_size;
 };
+
+/* Maximum number of asynchronous writes in progress */
+#define KBB_MBIO_DEPTH 8
+
+static merr_t
+mblk_write_chunk(struct kblock_builder *self, uint64_t mbid, const struct iovec *iov, int iovc)
+{
+    if (self->mbio)
+        return mpool_mbio_write(self->mbio, mbid, iov, iovc, &self->tag);
+
+    return mpool_mblock_write(self->mp, mbid, iov, iovc);
+}
 
 /**
  * mblk_blow_chunks() - Split a large mpool_mblock_write request into a
@@ -221,6 +237,9 @@ struct kblock_builder {
  * This function seems more complicated than necessary because it modifies
  * (and restores) iov_base and iov_len in the caller's iovec to avoid
  * allocating a temporary iovec.
+ *
+ * With asynchronous I/O, the caller must wait for the writes before it reuses the
+ * buffers, commits the mblock or deletes it, whether or not this function fails.
  */
 static merr_t
 mblk_blow_chunks(
@@ -293,7 +312,7 @@ mblk_blow_chunks(
 
             if (stats)
                 dt = get_time_ns();
-            err = mpool_mblock_write(self->mp, mbid, iov + ax, 1);
+            err = mblk_write_chunk(self, mbid, iov + ax, 1);
             if (ev(err))
                 return err;
             if (stats)
@@ -332,7 +351,7 @@ mblk_blow_chunks(
 
             if (stats)
                 dt = get_time_ns();
-            err = mpool_mblock_write(self->mp, mbid, iov + ax, bx - ax + 1);
+            err = mblk_write_chunk(self, mbid, iov + ax, bx - ax + 1);
             if (ev(err))
                 return err;
             if (stats)
@@ -902,6 +921,11 @@ kblock_finish(struct kblock_builder *bld)
      */
     chunk = 1024 * 1024;
     err = mblk_blow_chunks(bld, blkid, iov, iov_cnt, chunk);
+    if (bld->mbio) {
+        merr_t err2 = mpool_mbio_wait(bld->mbio, &bld->tag);
+
+        err = err ?: err2;
+    }
     if (ev(err))
         goto errout;
 
@@ -973,6 +997,8 @@ kbb_create(struct kblock_builder **builder_out, struct cn *cn, struct perfc_set 
     if (ev(err))
         goto err_exit2;
 
+    bld->mbio = mpool_mbio_create(bld->mp, KBB_MBIO_DEPTH);
+
     *builder_out = bld;
     return 0;
 
@@ -991,6 +1017,7 @@ kbb_destroy(struct kblock_builder *bld)
     if (ev(!bld))
         return;
 
+    mpool_mbio_destroy(bld->mbio);
     hlog_destroy(bld->composite_hlog);
     kblock_free(&bld->curr);
     delete_mblocks(bld->mp, &bld->finished_kblks);
