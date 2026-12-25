@@ -32,6 +32,10 @@ wal_bufset_open(
 void
 wal_bufset_close(struct wal_bufset *wbs);
 
+/* Get space for a record.  Returns NULL if the buffer is full.  Space becomes available when
+ * records are durable and their gen is ingested, so the caller has to see to both and try again.
+ * The index of the buffer is always returned in @cookie.
+ */
 void *
 wal_bufset_alloc(
     struct wal_bufset *wbs,
@@ -40,13 +44,20 @@ wal_bufset_alloc(
     uint32_t *wbidx,
     int64_t *cookie);
 
-void
+/* Account for a record.  Returns true if @gen just reached its limit.  Then the caller must
+ * start its ingest as soon as the header of the record is complete.
+ */
+bool
 wal_bufset_finish(
     struct wal_bufset *wbs,
     uint32_t wbidx,
     size_t len,
     uint64_t gen,
     uint64_t endoff);
+
+/* Whether the records of @gen exceed the part of the buffer that a single gen may use. */
+bool
+wal_bufset_gen_isfull(struct wal_bufset *wbs, uint32_t wbidx, uint64_t gen);
 
 void
 wal_bufset_reclaim(struct wal_bufset *wbs, uint64_t gen);

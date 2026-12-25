@@ -11,7 +11,6 @@
 #include <hse/util/slab.h>
 #include <hse/util/storage.h>
 #include <hse/util/vlb.h>
-#include <hse/util/xrand.h>
 
 #include "wal.h"
 #include "wal_buffer.h"
@@ -556,6 +555,20 @@ wal_bufset_close(struct wal_bufset *wbs)
     free(wbs);
 }
 
+/* A buffer counts as full 8M before its end, which leaves room for the largest record. */
+static HSE_ALWAYS_INLINE size_t
+wal_bufset_hwm(const struct wal_bufset *wbs)
+{
+    return wbs->wbs_buf_sz - (8u << MB_SHIFT);
+}
+
+/* Leave space for the next gen while this one is ingested. */
+static HSE_ALWAYS_INLINE size_t
+wal_bufset_genmax(const struct wal_bufset *wbs)
+{
+    return wal_bufset_hwm(wbs) / 2;
+}
+
 void *
 wal_bufset_alloc(
     struct wal_bufset *wbs,
@@ -564,9 +577,9 @@ wal_bufset_alloc(
     uint32_t *wbidx,
     int64_t *cookie)
 {
-    const size_t hwm = wbs->wbs_buf_sz - (8u << MB_SHIFT);
+    const size_t hwm = wal_bufset_hwm(wbs);
     struct wal_buffer *wb;
-    uint64_t offset, doff;
+    uint64_t offset;
     int slot;
 
     slot = *cookie;
@@ -581,34 +594,19 @@ wal_bufset_alloc(
 
     wb = wbs->wbs_bufv + slot;
 
-    offset = atomic_fetch_add(&wb->wb_offset_head, len);
+    /* Do not claim space that cannot be used at once.  The writer would have to wait with a gap
+     * in the buffer, which stops the flush.  Then the ingest, which frees the space, waits for
+     * the flush forever.
+     */
+    do {
+        const uint64_t tail = atomic_read_acq(&wb->wb_offset_tail);
+        const uint64_t doff = atomic_read_acq(&wb->wb_doff);
 
-    while (1) {
-        uint64_t tail = atomic_read(&wb->wb_offset_tail);
-
-        if (tail >= offset || offset - tail < hwm) {
-            doff = atomic_read(&wb->wb_doff);
-            if (offset < doff)
-                return NULL;
-
-            if (offset - doff < hwm)
-                break;
-        }
-
-        /* An excessive number of txn put+abort calls can fill up our buffer
-         * without an associated ingest to clean it up.
-         */
-        if (atomic_read(wbs->wbs_ingestgen) + 1 >= atomic_read(&wb->wb_curgen)) {
-            /* HSE_REVISIT: Force a c0kvms ingest... */
-            ev(1);
-        }
-
-        /* At this point we're within 8M of overflowing the wal buffer which
-         * we cannot allow.  This should only happen if the ingest pipeline
-         * configuration or throttle sensors are out of whack...
-         */
-        usleep((xrand64_tls() % 256) + 128);
-    }
+        /* The others are never ahead of the head, provided that it is read last. */
+        offset = atomic_read(&wb->wb_offset_head);
+        if (offset - tail >= hwm || offset - doff >= hwm)
+            return NULL;
+    } while (!atomic_cas(&wb->wb_offset_head, offset, offset + len));
 
     *offout = offset;
     *wbidx = slot;
@@ -616,10 +614,12 @@ wal_bufset_alloc(
     return wb->wb_buf + (offset % wbs->wbs_buf_sz);
 }
 
-void
+bool
 wal_bufset_finish(struct wal_bufset *wbs, uint32_t wbidx, size_t len, uint64_t gen, uint64_t endoff)
 {
     struct wal_buffer *wb = wbs->wbs_bufv + wbidx;
+    const size_t genmax = wal_bufset_genmax(wbs);
+    uint64_t genlen;
     uint32_t slot;
 
     slot = gen % NELEM(wb->wb_genoffv);
@@ -641,7 +641,17 @@ wal_bufset_finish(struct wal_bufset *wbs, uint32_t wbidx, size_t len, uint64_t g
         ; /* do nothing */
 
     assert(sizeof(wb->wb_genlenv) == sizeof(wb->wb_genoffv));
-    atomic_add(&wb->wb_genlenv[slot], len);
+    genlen = atomic_fetch_add(&wb->wb_genlenv[slot], len);
+
+    return genlen <= genmax && genlen + len > genmax;
+}
+
+bool
+wal_bufset_gen_isfull(struct wal_bufset *wbs, uint32_t wbidx, uint64_t gen)
+{
+    struct wal_buffer *wb = wbs->wbs_bufv + wbidx;
+
+    return atomic_read(&wb->wb_genlenv[gen % NELEM(wb->wb_genlenv)]) > wal_bufset_genmax(wbs);
 }
 
 void

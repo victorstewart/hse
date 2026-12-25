@@ -1482,8 +1482,18 @@ void
 c0sk_install_callback(struct c0sk *handle, struct kvdb_callback *cb)
 {
     struct c0sk_impl *self = c0sk_h2r(handle);
+    struct c0_kvmultiset *first;
 
+    mutex_lock(&self->c0sk_kvms_mutex);
     self->c0sk_cb = cb;
+
+    /* The active kvms was installed before.  Without the callback, nobody would give back the
+     * space that its data takes in the WAL buffer.
+     */
+    first = c0sk_get_first_c0kvms(handle);
+    if (first)
+        c0kvms_cb_setup(first, cb);
+    mutex_unlock(&self->c0sk_kvms_mutex);
 }
 
 uint64_t

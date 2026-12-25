@@ -20,6 +20,7 @@
 #include <hse/util/bonsai_tree.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/log2.h>
+#include <hse/util/xrand.h>
 
 #include "wal.h"
 #include "wal_buffer.h"
@@ -444,7 +445,12 @@ wal_sync_impl(struct wal *wal, struct wal_sync_waiter *swait)
 
     while (swait->ws_bufcnt > wal_bufset_durcnt(wal->wbs, WAL_BUF_MAX, swait->ws_offv) &&
            !swait->ws_err)
-        cv_timedwait(&swait->ws_cv, &wal->sync_mutex, wal->dur_ms, "walsync");
+    {
+        /* The notifier ends after an error, so it may not be there to report it. */
+        swait->ws_err = atomic_read(&wal->error);
+        if (!swait->ws_err)
+            cv_timedwait(&swait->ws_cv, &wal->sync_mutex, wal->dur_ms, "walsync");
+    }
 
 done:
     list_del(&swait->ws_link);
@@ -500,6 +506,45 @@ wal_cond_sync(struct wal *wal, uint64_t gen)
  * WAL data plane
  */
 
+/* Get space for a record, and wait for it if necessary. */
+static HSE_ALWAYS_INLINE merr_t
+wal_rec_alloc(
+    struct wal *wal,
+    size_t len,
+    uint64_t *offset,
+    uint32_t *wbidx,
+    int64_t *cookie,
+    void **rec)
+{
+    while (HSE_UNLIKELY(!(*rec = wal_bufset_alloc(wal->wbs, len, offset, wbidx, cookie)))) {
+        const uint64_t gen = c0sk_gen_current(wal->c0sk);
+        merr_t err;
+
+        /* Nothing frees the space after an error. */
+        err = atomic_read(&wal->error);
+        if (ev(err)) {
+            kvdb_health_error(wal->health, err);
+            return err;
+        }
+
+        err = kvdb_health_check(wal->health, KVDB_HEALTH_FLAG_ALL);
+        if (ev(err))
+            return err;
+
+        /* The records can be small, for instance those of transactions, or belong to
+         * transactions that were aborted.  Do not wait for c0 to fill up in this case.
+         * If the current gen is not the culprit, then an older one is, and its ingest
+         * has already begun.
+         */
+        if (wal_bufset_gen_isfull(wal->wbs, *cookie, gen))
+            c0sk_flush_gen(wal->c0sk, gen);
+
+        usleep((xrand64_tls() % 256) + 128);
+    }
+
+    return 0;
+}
+
 merr_t
 wal_put(
     struct wal *wal,
@@ -526,12 +571,9 @@ wal_put(
     kvlen = ALIGN(klen, kvalign) + ALIGN(vlen, kvalign);
     len = rlen + kvlen;
 
-    rec = wal_bufset_alloc(wal->wbs, len, &recout->offset, &recout->wbidx, &recout->cookie);
-    if (!rec) {
-        err = merr(ENOMEM); /* unrecoverable error */
-        kvdb_health_error(wal->health, err);
+    err = wal_rec_alloc(wal, len, &recout->offset, &recout->wbidx, &recout->cookie, (void **)&rec);
+    if (err)
         return err;
-    }
 
     recout->recbuf = rec;
     recout->len = len;
@@ -581,12 +623,9 @@ wal_del_impl(
     kalen = ALIGN(klen, kalign);
     len = rlen + kalen;
 
-    rec = wal_bufset_alloc(wal->wbs, len, &recout->offset, &recout->wbidx, &recout->cookie);
-    if (!rec) {
-        err = merr(ENOMEM); /* unrecoverable error */
-        kvdb_health_error(wal->health, err);
+    err = wal_rec_alloc(wal, len, &recout->offset, &recout->wbidx, &recout->cookie, (void **)&rec);
+    if (err)
         return err;
-    }
 
     recout->recbuf = rec;
     recout->len = len;
@@ -640,18 +679,16 @@ wal_txn(
     uint64_t rid, offset, gen;
     size_t rlen;
     uint32_t wbidx;
+    bool full;
+    merr_t err;
 
     if (!wal)
         return 0;
 
     rlen = wal_txn_reclen(wal->version);
-    rec = wal_bufset_alloc(wal->wbs, rlen, &offset, &wbidx, cookie);
-    if (!rec) {
-        merr_t err = merr(ENOMEM); /* unrecoverable error */
-
-        kvdb_health_error(wal->health, err);
+    err = wal_rec_alloc(wal, rlen, &offset, &wbidx, cookie, (void **)&rec);
+    if (err)
         return err;
-    }
 
     rid = atomic_inc_return(&wal->wal_rid);
     gen = c0sk_gen_current(wal->c0sk);
@@ -659,8 +696,11 @@ wal_txn(
 
     wal_txn_rec_pack(txid, seqno, cid, rec);
 
-    wal_bufset_finish(wal->wbs, wbidx, rlen, gen, offset + rlen);
+    full = wal_bufset_finish(wal->wbs, wbidx, rlen, gen, offset + rlen);
     wal_txn_rechdr_finish(rec, rlen, offset);
+
+    if (ev(full))
+        c0sk_flush_gen(wal->c0sk, gen);
 
     return 0;
 }
@@ -693,6 +733,8 @@ void
 wal_op_finish(struct wal *wal, struct wal_record *rec, uint64_t seqno, uint64_t gen, int rc)
 {
     if (wal) {
+        bool full;
+
         if (rc) {
             if (recoverable_error(rc))
                 rec->offset = WAL_ROFF_RECOV_ERR;
@@ -703,8 +745,11 @@ wal_op_finish(struct wal *wal, struct wal_record *rec, uint64_t seqno, uint64_t 
         }
 
         assert(gen);
-        wal_bufset_finish(wal->wbs, rec->wbidx, rec->len, gen, rec->offset + rec->len);
+        full = wal_bufset_finish(wal->wbs, rec->wbidx, rec->len, gen, rec->offset + rec->len);
         wal_rec_finish(rec, seqno, gen);
+
+        if (ev(full))
+            c0sk_flush_gen(wal->c0sk, gen);
     }
 }
 
@@ -783,6 +828,7 @@ wal_open(
     wal->ignore_replay = kvdb_mode_ignores_wal_replay(rp->mode);
     wal->allow_writes = kvdb_mode_allows_media_writes(rp->mode);
     wal->ikvdb = ikdb;
+    ikvdb_get_c0sk(ikdb, &wal->c0sk);
     wal->buf_managed = rp->dur_buf_managed;
     wal->buf_flags = wal->buf_managed ? HSE_BTF_MANAGED : 0;
 
@@ -828,7 +874,6 @@ wal_open(
         return 0;
     }
 
-    ikvdb_get_c0sk(ikdb, &wal->c0sk);
     wal->version = WAL_VERSION;
     wal_fileset_version_set(wal->wfset, wal->version);
 

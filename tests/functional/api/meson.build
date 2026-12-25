@@ -37,6 +37,13 @@ tests = {
     'prefix_delete_test': {},
     'transaction_api_test': {},
     'txn_cursor_test': {},
+    'wal_full_test': {
+        'sources': syscall_fault_sources,
+        'dependencies': [
+            hse_test_support_dep,
+        ],
+        'link_args': syscall_fault_link_args,
+    },
 }
 
 foreach t, params : tests
