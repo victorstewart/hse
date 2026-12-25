@@ -90,7 +90,6 @@ struct c0_kvmultiset_impl {
 };
 
 static struct kmem_cache *c0kvms_cache HSE_READ_MOSTLY;
-static atomic_ulong       c0kvms_gen;
 
 /* clang-format on */
 
@@ -953,27 +952,9 @@ c0kvms_putref(struct c0_kvmultiset *handle)
 }
 
 void
-c0kvms_gen_init(uint64_t gen)
-{
-    atomic_set(&c0kvms_gen, gen);
-}
-
-uint64_t
-c0kvms_gen_update(struct c0_kvmultiset *handle)
-{
-    struct c0_kvmultiset_impl *self = c0_kvmultiset_h2r(handle);
-
-    self->c0ms_gen = atomic_inc_return(&c0kvms_gen);
-
-    return self->c0ms_gen;
-}
-
-void
 c0kvms_gen_set(struct c0_kvmultiset *handle, uint64_t gen)
 {
     struct c0_kvmultiset_impl *self = c0_kvmultiset_h2r(handle);
-
-    c0kvms_gen_init(gen);
 
     self->c0ms_gen = gen;
 }
@@ -984,12 +965,6 @@ c0kvms_gen_read(struct c0_kvmultiset *handle)
     struct c0_kvmultiset_impl *self = c0_kvmultiset_h2r(handle);
 
     return self->c0ms_gen;
-}
-
-uint64_t
-c0kvms_gen_current(void)
-{
-    return atomic_read(&c0kvms_gen);
 }
 
 void

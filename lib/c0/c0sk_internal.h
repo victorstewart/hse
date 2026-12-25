@@ -107,7 +107,8 @@ struct c0sk_impl {
     struct mutex       c0sk_sync_mutex HSE_L1D_ALIGNED;
     struct list_head   c0sk_sync_waiters;
 
-    atomic_ulong c0sk_ingest_gen HSE_L1D_ALIGNED;
+    atomic_ulong c0sk_gen HSE_L1D_ALIGNED; /* gen of the latest kvms */
+    atomic_ulong c0sk_ingest_gen;
     atomic_int   c0sk_ingest_ldrcnt;
     sem_t        c0sk_sync_sema;
 
@@ -181,6 +182,16 @@ c0sk_install_c0kvms(struct c0sk_impl *self, struct c0_kvmultiset *old, struct c0
 /* MTF_MOCK */
 void
 c0sk_release_multiset(struct c0sk_impl *self, struct c0_kvmultiset *multiset);
+
+/**
+ * c0sk_queue_ingest() - replace the active kvmultiset, and enqueue it for ingest
+ * @self:   struct c0sk owning the struct c0_kvmultiset
+ * @old:    the kvms to ingest, on which the caller holds a reference
+ *
+ * Returns 0 if somebody else has already done so.
+ */
+merr_t
+c0sk_queue_ingest(struct c0sk_impl *self, struct c0_kvmultiset *old);
 
 /**
  * sync_current_multiset() - enqueue current kvmultiset for ingest

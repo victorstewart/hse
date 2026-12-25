@@ -105,9 +105,6 @@ c0kvms_refcnt(struct c0_kvmultiset *handle);
 uint64_t
 c0kvms_gen_read(struct c0_kvmultiset *mset);
 
-uint64_t
-c0kvms_gen_current(void);
-
 void
 c0kvms_cb_setup(struct c0_kvmultiset *handle, struct kvdb_callback *cb);
 
@@ -115,20 +112,11 @@ uint64_t
 c0kvms_ingest_seqno_get(struct c0_kvmultiset *handle);
 
 /**
- * c0kvms_gen_update() - update the kvms generation count
+ * c0kvms_gen_set() - set the kvms generation count
  * @mset:       struct c0_kvset to update
- *
- * Updates the given kvms' generation count to a new, unique generation
- * count that is younger than any kvms generation count currently in use.
- *
- * Return: The new kvms generation count
+ * @gen:        generation count, which is unique within the KVDB and larger than
+ *              that of all older kvmses
  */
-uint64_t
-c0kvms_gen_update(struct c0_kvmultiset *mset);
-
-void
-c0kvms_gen_init(uint64_t dgen);
-
 void
 c0kvms_gen_set(struct c0_kvmultiset *mset, uint64_t gen);
 

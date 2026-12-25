@@ -502,8 +502,10 @@ c0sk_open(
 
     c0sk->c0sk_ingest_width = kvdb_rp->c0_ingest_width;
 
-    if (gen > 0)
-        c0kvms_gen_init(gen);
+    /* The gens must be unique within a KVDB, and grow.  Do not share them between KVDBs,
+     * because each one starts with the gen that it finds on its media.
+     */
+    atomic_set(&c0sk->c0sk_gen, gen);
 
     stashp = HSE_LIKELY(atomic_read(&c0sk->c0sk_replaying) == 0) ? &c0sk->c0sk_stash : NULL;
 
@@ -1485,9 +1487,34 @@ c0sk_install_callback(struct c0sk *handle, struct kvdb_callback *cb)
 }
 
 uint64_t
-c0sk_gen_current(void)
+c0sk_gen_current(struct c0sk *handle)
 {
-    return c0kvms_gen_current();
+    struct c0sk_impl *self = c0sk_h2r(handle);
+
+    return atomic_read(&self->c0sk_gen);
+}
+
+void
+c0sk_flush_gen(struct c0sk *handle, uint64_t gen)
+{
+    struct c0sk_impl *self = c0sk_h2r(handle);
+    struct c0_kvmultiset *first;
+
+    rcu_read_lock();
+    first = c0sk_get_first_c0kvms(handle);
+    if (first) {
+        if (c0kvms_gen_read(first) <= gen)
+            c0kvms_getref(first);
+        else
+            first = NULL;
+    }
+    rcu_read_unlock();
+
+    if (!first)
+        return;
+
+    ev(c0sk_queue_ingest(self, first));
+    c0kvms_putref(first);
 }
 
 void
@@ -1500,6 +1527,7 @@ c0sk_gen_set(struct c0sk *handle, uint64_t gen)
     first = c0sk_get_first_c0kvms(handle);
     if (first) {
         c0kvms_gen_set(first, gen);
+        atomic_set(&self->c0sk_gen, gen);
         atomic_set(&self->c0sk_ingest_gen, gen);
     }
     mutex_unlock(&self->c0sk_kvms_mutex);

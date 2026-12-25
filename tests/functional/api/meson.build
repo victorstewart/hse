@@ -33,6 +33,7 @@ tests = {
         ],
         'link_args': syscall_fault_link_args,
     },
+    'multi_kvdb_test': {},
     'prefix_delete_test': {},
     'transaction_api_test': {},
     'txn_cursor_test': {},

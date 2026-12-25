@@ -145,7 +145,7 @@ c0sk_install_c0kvms(struct c0sk_impl *self, struct c0_kvmultiset *old, struct c0
     mutex_lock(&self->c0sk_kvms_mutex);
     first = c0sk_get_first_c0kvms(&self->c0sk_handle);
     if (first == old) {
-        c0kvms_gen_update(new);
+        c0kvms_gen_set(new, atomic_inc_return(&self->c0sk_gen));
 
         c0kvms_cb_setup(new, self->c0sk_cb);
 
@@ -851,7 +851,7 @@ exit_err:
         ingest->t10 = get_time_ns();
 
         ingest->gen = kvms_gen;
-        ingest->gencur = c0kvms_gen_current();
+        ingest->gencur = atomic_read(&c0sk->c0sk_gen);
     }
 
     c0kvms_putref(kvms);

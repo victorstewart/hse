@@ -77,6 +77,7 @@ struct wal {
     uint32_t   buf_flags;
     struct kvdb_health *health;
     struct ikvdb *ikvdb;
+    struct c0sk *c0sk;
     struct wal_iocb wiocb;
 };
 
@@ -653,7 +654,7 @@ wal_txn(
     }
 
     rid = atomic_inc_return(&wal->wal_rid);
-    gen = c0sk_gen_current();
+    gen = c0sk_gen_current(wal->c0sk);
     wal_rechdr_pack(rtype, rid, rlen, gen, rec);
 
     wal_txn_rec_pack(txid, seqno, cid, rec);
@@ -698,7 +699,7 @@ wal_op_finish(struct wal *wal, struct wal_record *rec, uint64_t seqno, uint64_t 
             else
                 rec->offset = WAL_ROFF_UNRECOV_ERR;
 
-            gen = gen ?: c0sk_gen_current();
+            gen = gen ?: c0sk_gen_current(wal->c0sk);
         }
 
         assert(gen);
@@ -827,6 +828,7 @@ wal_open(
         return 0;
     }
 
+    ikvdb_get_c0sk(ikdb, &wal->c0sk);
     wal->version = WAL_VERSION;
     wal_fileset_version_set(wal->wfset, wal->version);
 

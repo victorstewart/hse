@@ -319,8 +319,20 @@ c0sk_get_last_c0kvms(struct c0sk *handle);
 void
 c0sk_install_callback(struct c0sk *handle, struct kvdb_callback *cb);
 
+/* Get the gen of the latest kvms. */
 uint64_t
-c0sk_gen_current(void);
+c0sk_gen_current(struct c0sk *handle);
+
+/**
+ * c0sk_flush_gen() - start the ingest of a kvms, unless that has already happened
+ * @c0sk:   handle
+ * @gen:    gen of the kvms
+ *
+ * The caller must not be in the middle of a put, delete or prefix delete in c0sk.  In case of
+ * a failure, the kvms simply remains the active one.
+ */
+void
+c0sk_flush_gen(struct c0sk *handle, uint64_t gen);
 
 void
 c0sk_gen_set(struct c0sk *handle, uint64_t gen);
