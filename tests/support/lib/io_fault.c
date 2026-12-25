@@ -15,6 +15,7 @@
 static struct io_fault (*_Atomic submit_fn)(uint64_t nr);
 static int (*_Atomic sync_fn)(int fd);
 static atomic_ulong submitc;
+static _Thread_local struct io_uring *last_ring;
 
 int
 __real_io_uring_submit(struct io_uring *ring);
@@ -27,6 +28,7 @@ __wrap_fdatasync(int fd);
 
 void io_fault_inject(struct io_fault (*fn)(uint64_t nr))
 {
+    last_ring = NULL;
     atomic_store(&submitc, 0);
     atomic_store(&submit_fn, fn);
 }
@@ -35,6 +37,17 @@ uint64_t
 io_fault_submissions(void)
 {
     return atomic_load(&submitc);
+}
+
+unsigned int
+io_fault_inflight(void)
+{
+    if (!last_ring)
+        return 0;
+
+    /* requests that the kernel took, less those that it completed */
+    return io_uring_smp_load_acquire(last_ring->sq.khead) -
+        io_uring_smp_load_acquire(last_ring->cq.ktail);
 }
 
 void
@@ -88,6 +101,8 @@ __wrap_io_uring_submit(struct io_uring *ring)
     uint64_t user_data;
     unsigned int head;
     int rc;
+
+    last_ring = ring;
 
     if (fn && io_uring_sq_ready(ring) > 0)
         fault = fn(nr);

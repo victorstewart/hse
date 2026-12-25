@@ -38,6 +38,14 @@ uint64_t
 io_fault_submissions(void);
 
 /**
+ * io_fault_inflight() - number of requests in progress on the last ring that this thread used
+ *
+ * This regards rings since the last io_fault_inject() of this thread.  The ring must still exist.
+ */
+unsigned int
+io_fault_inflight(void);
+
+/**
  * io_fault_fdatasync() - set the function that is called before each fdatasync()
  *
  * @fn: returns 0 to go on, or the errno to fail with.  NULL stops the injection.

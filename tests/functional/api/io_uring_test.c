@@ -30,6 +30,7 @@
 
 static uint32_t genv[KEYC]; /* what each key should contain, 0 if it does not exist */
 static uint32_t gen;
+static bool full_compact; /* compact all from the open on, instead of nothing */
 static uint64_t *valbuf, *expectbuf, *pattern;
 
 static int
@@ -70,6 +71,7 @@ test_post(struct mtf_test_info *info)
 {
     io_fault_inject(NULL);
     io_fault_fdatasync(NULL);
+    full_compact = false;
 
     return 0;
 }
@@ -169,15 +171,16 @@ verify(struct mtf_test_info *lcl_ti, struct hse_kvs *kvs)
     ASSERT_EQ(0, hse_err_to_errno(err));
 }
 
+/* Wait at most @secs.  A compaction that fails is tried again and again. */
 static void
-compact(struct mtf_test_info *lcl_ti, struct hse_kvdb *kvdb)
+compact(struct mtf_test_info *lcl_ti, struct hse_kvdb *kvdb, int secs)
 {
     struct hse_kvdb_compact_status status;
     hse_err_t err;
 
     err = hse_kvdb_compact(kvdb, HSE_KVDB_COMPACT_FULL);
     ASSERT_EQ(0, hse_err_to_errno(err));
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < secs * 10; i++) {
         usleep(100000);
         err = hse_kvdb_compact_status_get(kvdb, &status);
         ASSERT_EQ(0, hse_err_to_errno(err));
@@ -192,7 +195,7 @@ kvdb_open(struct mtf_test_info *lcl_ti, bool io_uring, bool wal, struct hse_kvs 
     const char *paramv[] = {
         io_uring ? "storage.io_uring.enabled=true" : "storage.io_uring.enabled=false",
         wal ? "durability.enabled=true" : "durability.enabled=false",
-        "csched_full_compact=true",
+        full_compact ? "csched_full_compact=true" : "csched_full_compact=false",
     };
     const char *kvs_paramv[] = { "value.compression.default=on" };
     struct hse_kvdb *kvdb = NULL;
@@ -249,6 +252,7 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, data_integrity, test_pre, test_post)
     hse_err_t err;
 
     kvdb_make(lcl_ti);
+    full_compact = true;
 
     for (int round = 0; round < 8; round++) {
         const bool io_uring = round % 4 != 1, wal = round % 3 != 2;
@@ -268,7 +272,7 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, data_integrity, test_pre, test_post)
         }
         verify(lcl_ti, kvs);
 
-        compact(lcl_ti, kvdb);
+        compact(lcl_ti, kvdb, 30);
         verify(lcl_ti, kvs);
 
         if (io_uring)
@@ -368,10 +372,11 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error, test_pre, test_post)
         ASSERT_EQ(0, hse_err_to_errno(err));
     }
 
+    full_compact = true;
+    io_fault_inject(fault_eio);
     kvdb = kvdb_open(lcl_ti, true, true, &kvs);
     ASSERT_NE(NULL, kvdb);
-    io_fault_inject(fault_eio);
-    compact(lcl_ti, kvdb);
+    compact(lcl_ti, kvdb, 3);
     ASSERT_GT(io_fault_submissions(), 0);
     hse_kvdb_close(kvdb);
 
@@ -382,7 +387,7 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error, test_pre, test_post)
         verify(lcl_ti, kvs);
 
         /* It succeeds without the error. */
-        compact(lcl_ti, kvdb);
+        compact(lcl_ti, kvdb, 30);
         verify(lcl_ti, kvs);
         err = hse_kvdb_close(kvdb);
         ASSERT_EQ(0, hse_err_to_errno(err));
@@ -451,7 +456,7 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error_each, test_pre, test_po
     for (int i = 0; i < 2; i++) {
         kvdb = kvdb_open(lcl_ti, true, true, &kvs);
         ASSERT_NE(NULL, kvdb);
-        update(lcl_ti, kvs, KEYC / 4, false);
+        update(lcl_ti, kvs, KEYC / 20, false);
         err = hse_kvdb_close(kvdb);
         ASSERT_EQ(0, hse_err_to_errno(err));
     }
@@ -459,15 +464,17 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error_each, test_pre, test_po
     for (fault_nr = 0, atomic_store(&fault_hit, true); fault_hit; fault_nr++) {
         ASSERT_LT(fault_nr, 200);
 
-        kvdb = kvdb_open(lcl_ti, true, true, &kvs);
-        ASSERT_NE(NULL, kvdb);
-
+        /* The compaction can start before the open returns. */
+        full_compact = true;
         atomic_store(&fault_hit, false);
         io_fault_inject(fault_eio_once);
-        compact(lcl_ti, kvdb);
-        io_fault_inject(NULL);
+        kvdb = kvdb_open(lcl_ti, true, true, &kvs);
+        ASSERT_NE(NULL, kvdb);
+        compact(lcl_ti, kvdb, 1);
         hse_kvdb_close(kvdb);
+        io_fault_inject(NULL);
 
+        full_compact = false;
         kvdb = kvdb_open(lcl_ti, true, true, &kvs);
         ASSERT_NE(NULL, kvdb);
         verify(lcl_ti, kvs);
@@ -497,10 +504,14 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, no_interruptions, test_pre, test_post)
     ASSERT_NE(NULL, kvdb);
 
     for (int i = 0; i < 3000; i++) {
-        err = hse_kvs_put(kvs, 0, NULL, &i, sizeof(i), pattern, 8000);
-        ASSERT_EQ(0, hse_err_to_errno(err));
+        /* One sync in a hundred is large enough for asynchronous writes. */
+        for (int j = 0; j < (i % 100 ? 1 : 20); j++) {
+            err = hse_kvs_put(kvs, 0, NULL, &i, sizeof(i), pattern, i % 100 ? 8000 : VLEN_MAX);
+            ASSERT_EQ(0, hse_err_to_errno(err));
+        }
         err = hse_kvdb_sync(kvdb, 0);
         ASSERT_EQ(0, hse_err_to_errno(err));
+        ASSERT_EQ(0, io_fault_inflight());
 
         rc = epoll_wait(ep, &ev, 1, 1);
         ASSERT_EQ(0, rc);
