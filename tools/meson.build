@@ -107,6 +107,13 @@ tools = {
         'dependencies': [hse_internal_dep],
         'sources': files('omf_encoder_perf/omf_encoder_perf.c'),
     },
+    'iobench': {
+        'dependencies': [
+            hse_dep,
+            threads_dep,
+        ],
+        'sources': files('iobench/iobench.c'),
+    },
     'kmt': {
         'dependencies': [
             HdrHistogram_c_dep,
