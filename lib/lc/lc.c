@@ -620,7 +620,7 @@ copy_val(struct kvs_buf *vbuf, struct bonsai_val *val)
     merr_t err;
     uint copylen;
 
-    vbuf->b_len = bonsai_val_vlen(val);
+    vbuf->b_len = bonsai_val_ulen(val);
     copylen = vbuf->b_len;
 
     if (copylen > vbuf->b_buf_sz)
@@ -640,8 +640,6 @@ copy_val(struct kvs_buf *vbuf, struct bonsai_val *val)
 
             if (ev(outlen != min_t(uint, ulen, vbuf->b_buf_sz)))
                 return merr(EBUG);
-
-            vbuf->b_len = outlen;
         } else {
             memcpy(vbuf->b_buf, val->bv_value, copylen);
         }

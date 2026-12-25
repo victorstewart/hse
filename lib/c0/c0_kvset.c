@@ -708,7 +708,7 @@ c0kvs_get_excl(
         return 0;
     }
 
-    vbuf->b_len = bonsai_val_vlen(val);
+    vbuf->b_len = bonsai_val_ulen(val);
     copylen = vbuf->b_len;
 
     if (copylen > vbuf->b_buf_sz)
@@ -726,8 +726,6 @@ c0kvs_get_excl(
 
             if (ev(outlen != min_t(uint, ulen, vbuf->b_buf_sz)))
                 return merr(EBUG);
-
-            vbuf->b_len = outlen;
         } else {
             memcpy(vbuf->b_buf, val->bv_value, copylen);
         }
@@ -839,7 +837,7 @@ c0kvs_pfx_probe_cmn(
             copylen = min_t(size_t, kbuf->b_len, kbuf->b_buf_sz);
             memcpy(kbuf->b_buf, kv->bkv_key, copylen);
 
-            vbuf->b_len = bonsai_val_vlen(val);
+            vbuf->b_len = bonsai_val_ulen(val);
             copylen = vbuf->b_len;
 
             if (copylen > vbuf->b_buf_sz)
@@ -857,8 +855,6 @@ c0kvs_pfx_probe_cmn(
 
                     if (ev(outlen != min_t(uint, ulen, vbuf->b_buf_sz)))
                         return merr(EBUG);
-
-                    vbuf->b_len = outlen;
                 } else {
                     memcpy(vbuf->b_buf, val->bv_value, copylen);
                 }
