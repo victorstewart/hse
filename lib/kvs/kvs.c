@@ -20,6 +20,7 @@
 #include <hse/ikvdb/kvs.h>
 #include <hse/ikvdb/lc.h>
 #include <hse/ikvdb/limits.h>
+#include <hse/ikvdb/multi_get.h>
 #include <hse/ikvdb/tuple.h>
 #include <hse/ikvdb/wal.h>
 #include <hse/logging/logging.h>
@@ -361,6 +362,68 @@ kvs_get(
     perfc_lat_record(pkvsl_pc, PERFC_LT_PKVSL_KVS_GET, tstart);
 
     return err;
+}
+
+merr_t
+kvs_multi_get(
+    struct ikvs *kvs,
+    struct hse_kvdb_txn * const txn,
+    uint64_t seqno,
+    struct kvs_mget_key *mkv,
+    uint mkc,
+    struct kvs_mget_buf *mb)
+{
+    struct kvdb_ctxn *ctxn = txn ? kvdb_ctxn_h2h(txn) : 0;
+    struct kvs_mget_key *cnv[KVS_MGET_MAX];
+    struct c0 *c0 = kvs->ikv_c0;
+    struct lc *lc = kvs->ikv_lc;
+    uintptr_t seqnoref = 0;
+    uint cnc = 0;
+    merr_t err;
+
+    INVARIANT(mkc <= KVS_MGET_MAX);
+
+    /* Exclusively lock txn for query.
+     * seqnoref is invalid ater lock is released.
+     */
+    if (ctxn) {
+        err = kvdb_ctxn_trylock_read(ctxn, &seqnoref, &seqno);
+        if (err)
+            return err;
+    }
+
+    /* Every key must be looked up in c0, lc and cn in this order, because its
+     * values move that way.
+     */
+    for (uint i = 0; i < mkc; i++) {
+        struct kvs_mget_key *mk = mkv + i;
+        struct kvs_ktuple *kt = &mk->mk_kt;
+
+        assert(kt->kt_len >= kvs->ikv_rp.kvs_sfxlen);
+        kt->kt_hash = key_hash64(kt->kt_data, kt->kt_len - kvs->ikv_rp.kvs_sfxlen);
+
+        mk->mk_res = NOT_FOUND;
+        kvs_mget_buf_get(mb, mk);
+
+        mk->mk_err = c0_get(c0, kt, seqno, seqnoref, &mk->mk_res, &mk->mk_vbuf);
+
+        if (!mk->mk_err && mk->mk_res == NOT_FOUND)
+            mk->mk_err = lc_get(
+                lc, c0_index(c0), kvs->ikv_pfx_len, kt, seqno, seqnoref, &mk->mk_res, &mk->mk_vbuf);
+
+        if (!mk->mk_err && mk->mk_res == NOT_FOUND)
+            cnv[cnc++] = mk;
+        else
+            kvs_mget_buf_put(mb, mk);
+    }
+
+    if (ctxn)
+        kvdb_ctxn_unlock(ctxn);
+
+    if (cnc > 0)
+        cn_multi_get(kvs->ikv_cn, seqno, cnv, cnc, mb);
+
+    return 0;
 }
 
 merr_t

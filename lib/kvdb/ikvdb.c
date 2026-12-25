@@ -47,6 +47,7 @@
 #include <hse/ikvdb/lc.h>
 #include <hse/ikvdb/limits.h>
 #include <hse/ikvdb/mclass_policy.h>
+#include <hse/ikvdb/multi_get.h>
 #include <hse/ikvdb/omf_version.h>
 #include <hse/ikvdb/rparam_debug_flags.h>
 #include <hse/ikvdb/throttle.h>
@@ -2425,6 +2426,92 @@ ikvdb_kvs_get(
     }
 
     return kvs_get(kk->kk_ikvs, txn, kt, view_seqno, res, vbuf);
+}
+
+merr_t
+ikvdb_kvs_multi_get(
+    struct hse_kvs *handle,
+    const unsigned int flags,
+    struct hse_kvdb_txn * const txn,
+    struct hse_kvs_multi_get_entry *entryv,
+    size_t entryc,
+    void *buf,
+    size_t bufsz)
+{
+    struct kvdb_kvs *kk = (struct kvdb_kvs *)handle;
+    struct kvs_mget_buf mb = { .mb_base = buf, .mb_size = bufsz };
+    struct kvs_mget_key mkv[KVS_MGET_MAX];
+    uint64_t view_seqno = 0;
+    void *cookie = NULL;
+    merr_t first_err = 0;
+
+    INVARIANT(handle && entryv);
+
+    if (ev(!is_read_allowed(kk->kk_ikvs, txn)))
+        return merr(EINVAL);
+
+    /* Unlike a single get, this can take a while and needs all keys to be read
+     * at the same view.  Hence register the view, as cursors do, such that
+     * compaction keeps the values that are visible to it.  A transaction has
+     * done that already.
+     */
+    if (!txn) {
+        uint64_t tseqno;
+        merr_t err;
+
+        err = viewset_insert(kk->kk_viewset, &view_seqno, &tseqno, &cookie);
+        if (ev(err)) {
+            for (size_t i = 0; i < entryc; i++) {
+                entryv[i].entry_val = NULL;
+                entryv[i].entry_val_len = 0;
+                entryv[i].entry_found = false;
+                entryv[i].entry_err = err;
+            }
+
+            return err;
+        }
+
+        kvdb_ctxn_set_wait_commits(kk->kk_parent->ikdb_ctxn_set, tseqno);
+    }
+
+    for (size_t done = 0; done < entryc;) {
+        const uint mkc = min_t(size_t, entryc - done, NELEM(mkv));
+        merr_t err;
+
+        for (uint i = 0; i < mkc; i++)
+            kvs_ktuple_init_nohash(
+                &mkv[i].mk_kt, entryv[done + i].entry_key, entryv[done + i].entry_key_len);
+
+        err = kvs_multi_get(kk->kk_ikvs, txn, view_seqno, mkv, mkc, &mb);
+
+        for (uint i = 0; i < mkc; i++) {
+            struct hse_kvs_multi_get_entry *entry = entryv + done + i;
+            const struct kvs_mget_key *mk = mkv + i;
+            const merr_t kerr = err ? err : mk->mk_err;
+
+            entry->entry_err = kerr;
+            entry->entry_found = !kerr && mk->mk_res == FOUND_VAL;
+            entry->entry_val_len = entry->entry_found ? mk->mk_vbuf.b_len : 0;
+            entry->entry_val = NULL;
+
+            if (entry->entry_found && buf && mk->mk_vbuf.b_len <= mk->mk_vbuf.b_buf_sz)
+                entry->entry_val = mk->mk_vbuf.b_buf_sz ? mk->mk_vbuf.b_buf : buf;
+
+            if (!first_err)
+                first_err = kerr;
+        }
+
+        done += mkc;
+    }
+
+    if (cookie) {
+        uint64_t minview;
+        uint32_t minchg;
+
+        viewset_remove(kk->kk_viewset, cookie, &minchg, &minview);
+    }
+
+    return first_err;
 }
 
 merr_t

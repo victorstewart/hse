@@ -351,6 +351,17 @@ cn_get(
     return cn_tree_lookup(cn->cn_tree, &cn->cn_pc_get, kt, seq, res, NULL, vbuf);
 }
 
+void
+cn_multi_get(
+    struct cn *cn,
+    uint64_t seq,
+    struct kvs_mget_key **mkv,
+    unsigned int mkc,
+    struct kvs_mget_buf *mb)
+{
+    cn_tree_multi_lookup(cn->cn_tree, &cn->cn_pc_get, seq, mkv, mkc, mb);
+}
+
 merr_t
 cn_pfx_probe(
     struct cn *cn,

@@ -117,6 +117,64 @@ wbti_get_page(struct wbti *self, uint32_t node_idx)
     self->node_idx = node_idx;
 }
 
+/* Return the child of internal node @node that leads to the given key.
+ */
+static HSE_ALWAYS_INLINE int
+wbt_ine_child(const struct wbt_node_hdr_omf *node, const void *kt_data, uint kt_len)
+{
+    const struct wbt_ine_omf *ine;
+    const void *node_pfx, *kdata;
+    uint node_pfx_len, klen, cmplen;
+    int first, last, j, cmp;
+
+    first = 0;
+    last = omf_wbn_num_keys(node) - 1;
+
+    wbt_node_pfx(node, &node_pfx, &node_pfx_len);
+
+    /* Check if key's prefix lies within this node's range.
+     * If the prefix doesn't match, redirect to
+     *  1. first's child if key's pfx is smaller than the node's
+     *  2. last's child if key's pfx is larger than the node's
+     */
+    cmplen = min_t(uint, node_pfx_len, kt_len);
+    cmp = keycmp(kt_data, cmplen, node_pfx, cmplen);
+    if (cmp) {
+        if (cmp > 0)
+            first = last + 1; /* go right */
+
+        goto navigate;
+    }
+
+    /* prefetch first node in binary search */
+    __builtin_prefetch(wbt_ine(node, (first + last) / 2));
+
+    /* binary search over key suffixes in node to find
+     * the child edge to follow
+     */
+    while (first <= last) {
+        j = (first + last) / 2;
+        ine = wbt_ine(node, j);
+        wbt_ine_key(node, ine, &kdata, &klen);
+
+        cmp = keycmp(kt_data + cmplen, kt_len - cmplen, kdata, klen);
+        if (cmp < 0)
+            last = j - 1; /* kt_data < kdata */
+        else if (cmp > 0)
+            first = j + 1; /* kt_data > kdata */
+        else {
+            first = j; /* kt_data == kdata */
+            break;
+        }
+    }
+
+navigate:
+    /* follow edge indicated by 'first' */
+    assert(first <= omf_wbn_num_keys(node));
+
+    return omf_ine_left_child(wbt_ine(node, first));
+}
+
 static int
 wbtr_seek_page(
     const void *base,
@@ -126,8 +184,7 @@ wbtr_seek_page(
     uint lcp)
 {
     const struct wbt_node_hdr_omf *node;
-    int j, cmp, node_num;
-    uint cmplen;
+    int node_num;
     size_t pg;
 
     /* pull struct derefs out of the loop */
@@ -144,62 +201,10 @@ wbtr_seek_page(
     node = base + pg * PAGE_SIZE;
 
     while (omf_wbn_magic(node) == WBT_INE_NODE_MAGIC) {
-        const struct wbt_ine_omf *ine;
+        const int child = wbt_ine_child(node, kt_data, kt_len);
 
-        int first = 0;
-        int last = omf_wbn_num_keys(node) - 1;
-
-        const void *node_pfx;
-        uint node_pfx_len;
-
-        const void *kdata;
-        uint klen;
-
-        wbt_node_pfx(node, &node_pfx, &node_pfx_len);
-
-        /* Check if key's prefix lies within this node's range.
-         * If the prefix doesn't match, redirect to
-         *  1. first's child if key's pfx is smaller than the node's
-         *  2. last's child if key's pfx is larger than the node's
-         */
-        cmplen = min_t(uint, node_pfx_len, kt_len);
-        cmp = keycmp(kt_data, cmplen, node_pfx, cmplen);
-        if (cmp) {
-            if (cmp > 0)
-                first = last + 1; /* go right */
-
-            goto navigate;
-        }
-
-        /* prefetch first node in binary search */
-        __builtin_prefetch(wbt_ine(node, (first + last) / 2));
-
-        /* binary search over key suffixes in node to find
-         * the child edge to follow
-         */
-        while (first <= last) {
-            j = (first + last) / 2;
-            ine = wbt_ine(node, j);
-            wbt_ine_key(node, ine, &kdata, &klen);
-
-            cmp = keycmp(kt_data + cmplen, kt_len - cmplen, kdata, klen);
-            if (cmp < 0)
-                last = j - 1; /* kt_data < kdata */
-            else if (cmp > 0)
-                first = j + 1; /* kt_data > kdata */
-            else {
-                first = j; /* kt_data == kdata */
-                break;
-            }
-        }
-
-    navigate:
-        /* follow edge indicated by 'first' */
-        assert(first <= omf_wbn_num_keys(node));
-        ine = wbt_ine(node, first);
-
-        assert(omf_ine_left_child(ine) < node_num);
-        node_num = omf_ine_left_child(ine);
+        assert(child < node_num);
+        node_num = child;
 
         assert(0 <= node_num && node_num < wbd->wbd_n_pages);
         pg = first_page + node_num;
@@ -745,6 +750,104 @@ wbti_reset(
     }
 }
 
+/* Return the entry for the given key in leaf node @node, NULL if there is none.
+ */
+static HSE_ALWAYS_INLINE const struct wbt_lfe_omf *
+wbt_lfe_find(const struct wbt_node_hdr_omf *node, const void *kt_data, uint kt_len)
+{
+    const void *node_pfx, *kdata;
+    uint node_pfx_len, klen;
+    int first, last;
+
+    assert(omf_wbn_magic(node) == WBT_LFE_NODE_MAGIC);
+
+    /* binary search over keys in node */
+    first = 0;
+    last = omf_wbn_num_keys(node) - 1;
+
+    wbt_node_pfx(node, &node_pfx, &node_pfx_len);
+
+    if (kt_len < node_pfx_len)
+        return NULL;
+
+    if (keycmp(kt_data, node_pfx_len, node_pfx, node_pfx_len))
+        return NULL; /* prefix didn't match; key not found */
+
+    /* prefetch first node in binary search */
+    __builtin_prefetch(wbt_lfe(node, (first + last) / 2));
+
+    kt_data += node_pfx_len;
+    kt_len -= node_pfx_len;
+
+    while (first <= last) {
+        const int j = (first + last) / 2;
+        const struct wbt_lfe_omf *lfe = wbt_lfe(node, j);
+        int cmp;
+
+        wbt_lfe_key(node, lfe, &kdata, &klen); /* sfx */
+
+        cmp = keycmp(kt_data, kt_len, kdata, klen);
+        if (cmp < 0)
+            last = j - 1;
+        else if (cmp > 0)
+            first = j + 1;
+        else
+            return lfe;
+    }
+
+    return NULL;
+}
+
+/* Return the offset from @base of the metadata of leaf entry @lfe.
+ */
+static HSE_ALWAYS_INLINE size_t
+wbt_lfe_kmd_off(
+    const struct wbt_desc *wbd,
+    const struct wbt_node_hdr_omf *node,
+    const struct wbt_lfe_omf *lfe)
+{
+    const size_t off = wbt_lfe_kmd(node, lfe);
+
+    assert(off < wbd->wbd_kmd_pgc * PAGE_SIZE);
+
+    return PAGE_SIZE * (wbd->wbd_first_page + wbd->wbd_root + 1) + off;
+}
+
+/* Find the newest value at or below view @seq in the metadata at @kmd.
+ */
+static HSE_ALWAYS_INLINE void
+wbt_kmd_find(
+    const void *kmd,
+    uint64_t seq,
+    enum key_lookup_res *lookup_res,
+    struct vgmap *vgmap,
+    struct kvs_vtuple_ref *vref)
+{
+    size_t off = 0;
+    uint64_t vseq;
+    uint nvals;
+
+    nvals = kmd_count(kmd, &off);
+    assert(nvals > 0);
+
+    while (nvals--) {
+        wbt_read_kmd_vref(kmd, vgmap, &off, &vseq, vref);
+        if (seq >= vseq) {
+            vref->vr_seq = vseq;
+            if (vref->vr_type == VTYPE_TOMB)
+                *lookup_res = FOUND_TMB;
+            else if (vref->vr_type == VTYPE_PTOMB)
+                *lookup_res = FOUND_PTMB;
+            else
+                *lookup_res = FOUND_VAL;
+
+            return;
+        }
+    }
+
+    *lookup_res = NOT_FOUND;
+}
+
 merr_t
 wbtr_read_vref(
     const void *base,
@@ -756,97 +859,56 @@ wbtr_read_vref(
     struct kvs_vtuple_ref *vref)
 {
     const struct wbt_node_hdr_omf *node;
-    int j, cmp, node_num;
-    int first, last;
-    size_t pg;
-    const void *kdata, *kt_data;
-    uint klen, kt_len;
     const struct wbt_lfe_omf *lfe;
-
-    const void *node_pfx;
-    uint node_pfx_len;
-
-    kt_data = kt->kt_data;
-    kt_len = kt->kt_len;
+    int node_num;
 
     assert(kt->kt_len > 0);
 
-    if (HSE_UNLIKELY(!wbd->wbd_n_pages))
-        goto done;
-
-    node_num = wbtr_seek_page(base, wbd, kt_data, kt_len, 0);
-
-    assert(0 <= node_num && node_num < wbd->wbd_n_pages);
-    pg = wbd->wbd_first_page + node_num;
-    node = base + pg * PAGE_SIZE;
-
-    /* at leaf */
-    assert(omf_wbn_magic(node) == WBT_LFE_NODE_MAGIC);
-
-    /* binary search over keys in node */
-    first = 0;
-    last = omf_wbn_num_keys(node) - 1;
-
-    wbt_node_pfx(node, &node_pfx, &node_pfx_len);
-
-    if (kt_len < node_pfx_len)
-        goto done;
-
-    cmp = keycmp(kt->kt_data, node_pfx_len, node_pfx, node_pfx_len);
-    if (cmp)
-        goto done; /* prefix didn't match; key not found */
-
-    /* prefetch first node in binary search */
-    __builtin_prefetch(wbt_lfe(node, (first + last) / 2));
-
-    kt_data += node_pfx_len;
-    kt_len -= node_pfx_len;
-
-    while (first <= last) {
-        j = (first + last) / 2;
-        lfe = wbt_lfe(node, j);
-        wbt_lfe_key(node, lfe, &kdata, &klen); /* sfx */
-
-        cmp = keycmp(kt_data, kt_len, kdata, klen);
-        if (cmp < 0)
-            last = j - 1;
-        else if (cmp > 0)
-            first = j + 1;
-        else {
-            /* Found key */
-            const void *kmd;
-            size_t off;
-            uint64_t vseq;
-            uint nvals;
-
-            kmd = base + PAGE_SIZE * (wbd->wbd_first_page + wbd->wbd_root + 1);
-
-            off = wbt_lfe_kmd(node, lfe);
-            assert(off < wbd->wbd_kmd_pgc * PAGE_SIZE);
-            nvals = kmd_count(kmd, &off);
-            assert(nvals > 0);
-            while (nvals--) {
-                wbt_read_kmd_vref(kmd, vgmap, &off, &vseq, vref);
-                assert(off <= wbd->wbd_kmd_pgc * PAGE_SIZE);
-                if (seq >= vseq) {
-                    vref->vr_seq = vseq;
-                    if (vref->vr_type == VTYPE_TOMB)
-                        *lookup_res = FOUND_TMB;
-                    else if (vref->vr_type == VTYPE_PTOMB)
-                        *lookup_res = FOUND_PTMB;
-                    else
-                        *lookup_res = FOUND_VAL;
-
-                    return 0;
-                }
-            }
-            break;
-        }
-    }
-done:
     /* Not finding the key is *not* an error. */
     *lookup_res = NOT_FOUND;
+
+    if (HSE_UNLIKELY(!wbd->wbd_n_pages))
+        return 0;
+
+    node_num = wbtr_seek_page(base, wbd, kt->kt_data, kt->kt_len, 0);
+
+    assert(0 <= node_num && node_num < wbd->wbd_n_pages);
+    node = base + (wbd->wbd_first_page + node_num) * PAGE_SIZE;
+
+    lfe = wbt_lfe_find(node, kt->kt_data, kt->kt_len);
+    if (lfe)
+        wbt_kmd_find(base + wbt_lfe_kmd_off(wbd, node, lfe), seq, lookup_res, vgmap, vref);
+
     return 0;
+}
+
+bool
+wbtr_step(
+    const void *base,
+    const struct wbt_desc *wbd,
+    const struct kvs_ktuple *kt,
+    uint32_t *node_num,
+    size_t *kmd_off)
+{
+    const struct wbt_node_hdr_omf *node;
+    const struct wbt_lfe_omf *lfe;
+
+    assert(*node_num < wbd->wbd_n_pages);
+    node = base + (wbd->wbd_first_page + *node_num) * PAGE_SIZE;
+
+    *kmd_off = 0;
+
+    if (omf_wbn_magic(node) == WBT_INE_NODE_MAGIC) {
+        *node_num = wbt_ine_child(node, kt->kt_data, kt->kt_len);
+        return true;
+    }
+
+    lfe = wbt_lfe_find(node, kt->kt_data, kt->kt_len);
+    if (!lfe)
+        return false;
+
+    *kmd_off = wbt_lfe_kmd_off(wbd, node, lfe);
+    return true;
 }
 
 void

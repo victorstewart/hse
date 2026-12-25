@@ -113,6 +113,23 @@ cn_get(
     enum key_lookup_res *res,
     struct kvs_buf *vbuf);
 
+struct kvs_mget_key;
+struct kvs_mget_buf;
+
+/**
+ * cn_multi_get() - cn_get() for up to KVS_MGET_MAX keys at once
+ *
+ * The caller must keep a view at @seq in a viewset.
+ */
+/* MTF_MOCK */
+void
+cn_multi_get(
+    struct cn *cn,
+    uint64_t seq,
+    struct kvs_mget_key **mkv,
+    unsigned int mkc,
+    struct kvs_mget_buf *mb);
+
 struct query_ctx;
 
 merr_t

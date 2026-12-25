@@ -12,6 +12,8 @@
 
 #include <hse/test/mtf/framework.h>
 
+#include "cn/bloom_reader.h"
+
 MTF_BEGIN_UTEST_COLLECTION(bloom_filter_basic);
 
 MTF_DEFINE_UTEST(bloom_filter_basic, DoesAnything)
@@ -136,6 +138,57 @@ MTF_DEFINE_UTEST(bloom_filter_basic, BasicInsert)
 
         free(bits);
     }
+}
+
+/* A lookup must read nothing but the bucket at bloom_reader_addr(). */
+MTF_DEFINE_UTEST(bloom_filter_basic, ReaderAddress)
+{
+    const uint32_t n_elts = 10000;
+    struct bloom_desc rd = {};
+    struct bf_bithash_desc desc;
+    struct bloom_filter f;
+    uint8_t *bits;
+    size_t sz, bktsz;
+
+    desc = bf_compute_bithash_est(10000);
+    sz = ALIGN(n_elts * desc.bhd_bits_per_elt / CHAR_BIT, PAGE_SIZE);
+    bits = aligned_alloc(PAGE_SIZE, sz);
+    ASSERT_NE(NULL, bits);
+    memset(bits, 0, sz);
+
+    bf_filter_init(&f, desc, n_elts, bits, sz);
+    for (uint32_t i = 0; i < n_elts; i++)
+        bf_filter_insert_by_hash(&f, hse_hash64(&i, sizeof(i)));
+
+    /* Without a bitmap there is nothing to read, and every key may exist. */
+    ASSERT_EQ(NULL, bloom_reader_addr(&rd, 1));
+    ASSERT_TRUE(bloom_reader_lookup(&rd, 1));
+
+    rd.bd_bitmap = bits;
+    rd.bd_modulus = f.bf_modulus;
+    rd.bd_bktshift = f.bf_bktshift;
+    rd.bd_n_hashes = f.bf_n_hashes;
+    rd.bd_rotl = f.bf_rotl;
+    rd.bd_bktmask = f.bf_bktmask;
+    bktsz = (1u << f.bf_bktshift) / CHAR_BIT;
+
+    for (uint32_t i = 0; i < n_elts; i++) {
+        const uint64_t hash = hse_hash64(&i, sizeof(i));
+        const uint8_t *addr = bloom_reader_addr(&rd, hash);
+        uint8_t saved[PAGE_SIZE];
+
+        ASSERT_LE(bktsz, sizeof(saved));
+        ASSERT_GE(addr, bits);
+        ASSERT_LE(addr + bktsz, bits + sz);
+        ASSERT_TRUE(bloom_reader_lookup(&rd, hash));
+
+        memcpy(saved, addr, bktsz);
+        memset(bits + (addr - bits), 0, bktsz);
+        ASSERT_FALSE(bloom_reader_lookup(&rd, hash));
+        memcpy(bits + (addr - bits), saved, bktsz);
+    }
+
+    free(bits);
 }
 
 MTF_DEFINE_UTEST(bloom_filter_basic, RepeatableBasic)

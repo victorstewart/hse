@@ -18,6 +18,13 @@ tests = {
     },
     'kvdb_api_test': {},
     'kvs_api_test': {},
+    'multi_get_test': {
+        'link_args': [
+            '-Wl,--wrap=c0_get',
+            '-Wl,--wrap=kvdb_ctxn_set_wait_commits',
+            '-Wl,--wrap=viewset_insert',
+        ],
+    },
     'transaction_api_test': {},
 }
 

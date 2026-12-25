@@ -277,24 +277,92 @@ int
 kvset_kblk_start(struct kvset *kvset, const void *key, int len, bool reverse);
 
 /**
- * kvset_lookup() - Search a kvset for a key and return its value
+ * kvset_lookup_vref() - Search a kvset for a key and find out where its value is
  * @kvset:  kvset to search
  * @kt:     key to search for
  * @kdisc:  key discriminator
  * @seq:    sequence number
- * @result: (output) one of NOT_FOUND, FOUND_VAL, or FOUND_TMB (tombstone)
- * @vbuf:   (output) value if result==FOUND_VAL
- *                   If vbuf->b_buf is NULL, a buffer large enough to hold the
- *                   value will be allocated.
+ * @res:    (output) one of NOT_FOUND, FOUND_VAL, or FOUND_TMB (tombstone)
+ * @vref:   (output) reference to the value, valid as long as the kvset is
  */
 merr_t
-kvset_lookup(
+kvset_lookup_vref(
     struct kvset *kvset,
     struct kvs_ktuple *kt,
     const struct key_disc *kdisc,
     uint64_t seq,
     enum key_lookup_res *res,
-    struct kvs_buf *vbuf);
+    struct kvs_vtuple_ref *vref);
+
+/**
+ * kvset_lookup_val() - Copy a value for which kvset_lookup_vref() returned FOUND_VAL
+ * @kvset:  kvset with the value
+ * @vref:   reference to the value
+ * @vbuf:   (output) value
+ */
+merr_t
+kvset_lookup_val(struct kvset *kvset, struct kvs_vtuple_ref *vref, struct kvs_buf *vbuf);
+
+/**
+ * kvset_val_addr() - find out what kvset_lookup_val() reads from the memory map
+ * @vbufsz: size of the buffer for the value
+ * @len:    (output) number of bytes
+ *
+ * Return: address, NULL if it reads nothing from the memory map of a vblock.
+ */
+const void *
+kvset_val_addr(
+    struct kvset *kvset,
+    const struct kvs_vtuple_ref *vref,
+    uint32_t vbufsz,
+    size_t *len);
+
+/**
+ * struct kvset_walk - the path of a key through the index of a kvset
+ * @kw_kblk:  index of the kblock that may have the key
+ * @kw_node:  wbtree node number
+ * @kw_bloom: true if at the bloom filter, false if at a wbtree node
+ * @kw_hash:  hash of the key for the bloom filter
+ * @kw_addr:  memory-mapped address of what the next step reads, NULL if nothing
+ */
+struct kvset_walk {
+    uint32_t kw_kblk;
+    uint32_t kw_node;
+    bool kw_bloom;
+    uint64_t kw_hash;
+    const void *kw_addr;
+};
+
+enum kvset_walk_res {
+    KVSET_WALK_MORE, /* go on with the next step */
+    KVSET_WALK_MISS, /* the kvset does not have the key */
+    KVSET_WALK_HIT,  /* the kvset has the key, its metadata is at @kw_addr */
+};
+
+/**
+ * kvset_walk_start() - begin to walk the path that kvset_lookup_vref() takes
+ *
+ * The walk stops before everything it reads, so that the caller can request that
+ * for many keys at once and only then wait for it.  It is of no other use: the
+ * caller must still look the key up.  Starting a walk reads nothing from media.
+ *
+ * Return: false if the key is outside of the kvset's key range.
+ */
+bool
+kvset_walk_start(
+    struct kvset *kvset,
+    const struct kvs_ktuple *kt,
+    const struct key_disc *kdisc,
+    struct kvset_walk *walk);
+
+/**
+ * kvset_walk_step() - read what is at @kw_addr, and stop before the next read
+ *
+ * Leaves out prefix tombstones, and does not check if the key has a value that is
+ * visible to the view.
+ */
+enum kvset_walk_res
+kvset_walk_step(struct kvset *kvset, const struct kvs_ktuple *kt, struct kvset_walk *walk);
 
 struct query_ctx;
 

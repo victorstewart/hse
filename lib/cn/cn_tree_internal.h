@@ -131,6 +131,8 @@ struct cn_tree {
 
     struct cn_kle_cache ct_kle_cache HSE_L1D_ALIGNED;
 
+    atomic_int ct_mget_media; /* multi-gets had to read from media */
+
     struct rmlock ct_lock;
 };
 

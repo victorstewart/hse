@@ -926,7 +926,7 @@ kvset_close(struct kvset *ks)
 
 static int
 kblk_plausible(
-    struct kvset_kblk *kblk,
+    const struct kvset_kblk *kblk,
     const struct key_disc *kdisc,
     const void *key,
     int len,
@@ -1067,6 +1067,14 @@ kvset_kblk_start(struct kvset *ks, const void *key, int len, bool reverse)
     }
 }
 
+/* The bloom filter has the hash of the whole key, kt_hash excludes the suffix.
+ */
+static HSE_ALWAYS_INLINE uint64_t
+kvset_bloom_hash(const struct kvset *ks, const struct kvs_ktuple *kt)
+{
+    return ks->ks_rp->kvs_sfxlen ? key_hash64(kt->kt_data, kt->kt_len) : kt->kt_hash;
+}
+
 static merr_t
 kblk_get_value_ref(
     struct kvset *ks,
@@ -1077,12 +1085,8 @@ kblk_get_value_ref(
     struct kvs_vtuple_ref *vref)
 {
     struct kvset_kblk *kblk = ks->ks_kblks + kblk_idx;
-    uint64_t hash = kt->kt_hash;
 
-    if (ks->ks_rp->kvs_sfxlen)
-        hash = key_hash64(kt->kt_data, kt->kt_len);
-
-    if (!bloom_reader_lookup(&kblk->kb_blm_desc, hash))
+    if (!bloom_reader_lookup(&kblk->kb_blm_desc, kvset_bloom_hash(ks, kt)))
         return 0;
 
     return wbtr_read_vref(
@@ -1115,32 +1119,20 @@ kvset_ptomb_lookup(
     return 0;
 }
 
-static merr_t
-kvset_lookup_vref(
-    struct kvset *ks,
-    struct kvs_ktuple *kt,
-    const struct key_disc *kdisc,
-    uint64_t seq,
-    enum key_lookup_res *result,
-    struct kvs_vtuple_ref *vref)
+/* Return the index of the one kblock whose key range includes the given key,
+ * or -1 if the kvset has none.
+ */
+static HSE_ALWAYS_INLINE int
+kvset_kblk_find(const struct kvset *ks, const struct kvs_ktuple *kt, const struct key_disc *kdisc)
 {
     int first, last;
     int rc, i;
     int lcp;
-    merr_t err;
-
-    enum key_lookup_res pt_result;
-    struct kvs_vtuple_ref pt_vref;
 
     lcp = 0;
 
     first = 0;
     last = ks->ks_st.kst_kblks - 1;
-
-    pt_result = NOT_FOUND;
-    err = kvset_ptomb_lookup(ks, kt, seq, &pt_result, &pt_vref);
-    if (ev(err))
-        return err;
 
     /* If (kvset->ks_lcp > 0) then all keys in the kvset have a common
      * prefix of at least kvset->ks_lcp bytes.  Here we compute the
@@ -1161,34 +1153,55 @@ kvset_lookup_vref(
      */
     rc = key_disc_cmp(kdisc, &ks->ks_kdisc_max);
     if (rc > 0)
-        goto done;
+        return -1;
 
     rc = key_disc_cmp(kdisc, &ks->ks_kdisc_min);
     if (rc < 0)
-        goto done;
+        return -1;
 
 search:
     while (first <= last) {
         i = (first + last) / 2;
 
         rc = kblk_plausible(ks->ks_kblks + i, kdisc, kt->kt_data, kt->kt_len, lcp);
-        if (rc < 0) {
+        if (rc < 0)
             last = i - 1;
-            continue;
-        }
-        if (rc > 0) {
+        else if (rc > 0)
             first = i + 1;
-            continue;
-        }
+        else
+            return i;
+    }
 
+    return -1;
+}
+
+merr_t
+kvset_lookup_vref(
+    struct kvset *ks,
+    struct kvs_ktuple *kt,
+    const struct key_disc *kdisc,
+    uint64_t seq,
+    enum key_lookup_res *result,
+    struct kvs_vtuple_ref *vref)
+{
+    merr_t err;
+    int i;
+
+    enum key_lookup_res pt_result;
+    struct kvs_vtuple_ref pt_vref;
+
+    pt_result = NOT_FOUND;
+    err = kvset_ptomb_lookup(ks, kt, seq, &pt_result, &pt_vref);
+    if (ev(err))
+        return err;
+
+    i = kvset_kblk_find(ks, kt, kdisc);
+    if (i >= 0) {
         err = kblk_get_value_ref(ks, i, kt, seq, result, vref);
         if (ev(err))
             return err;
-
-        break;
     }
 
-done:
     if (pt_result == FOUND_PTMB) {
         if (*result == NOT_FOUND || pt_vref.vr_seq > vref->vr_seq) {
             *result = pt_result;
@@ -1337,7 +1350,16 @@ kvset_lookup_val_direct_decompress(
     return ev(err);
 }
 
-static merr_t
+/* Whether a lookup reads @copylen bytes of a value straight from media rather
+ * than through the memory map.
+ */
+static HSE_ALWAYS_INLINE bool
+kvset_val_is_direct(const struct kvset *ks, const struct vblock_desc *vbd, uint copylen)
+{
+    return copylen >= ks->ks_vmax && vbd->vbd_mblkdesc->mclass != HSE_MCLASS_PMEM;
+}
+
+merr_t
 kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *vbuf)
 {
     const struct vblock_desc *vbd;
@@ -1369,7 +1391,7 @@ kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *
     dst = vbuf->b_buf;
     copylen = min(vref->vb.vr_len, vbuf->b_buf_sz);
 
-    direct = (copylen >= ks->ks_vmax) && (vbd->vbd_mblkdesc->mclass != HSE_MCLASS_PMEM);
+    direct = kvset_val_is_direct(ks, vbd, copylen);
 
     if (!copylen)
         goto done;
@@ -1566,26 +1588,80 @@ done:
     return 0;
 }
 
-merr_t
-kvset_lookup(
-    struct kvset *ks,
-    struct kvs_ktuple *kt,
-    const struct key_disc *kdisc,
-    uint64_t seq,
-    enum key_lookup_res *res,
-    struct kvs_buf *vbuf)
+const void *
+kvset_val_addr(struct kvset *ks, const struct kvs_vtuple_ref *vref, uint32_t vbufsz, size_t *len)
 {
-    struct kvs_vtuple_ref vref;
-    merr_t err;
+    const struct vblock_desc *vbd;
+    uint copylen, omlen;
 
-    err = kvset_lookup_vref(ks, kt, kdisc, seq, res, &vref);
-    if (ev(err))
-        return err;
+    if (vref->vr_type != VTYPE_UCVAL && vref->vr_type != VTYPE_CVAL)
+        return NULL;
 
-    if (*res != FOUND_VAL)
-        return 0;
+    vbd = lvx2vbd(ks, vref->vb.vr_index);
+    copylen = min(vref->vb.vr_len, vbufsz);
 
-    return kvset_lookup_val(ks, &vref, vbuf);
+    if (!copylen || kvset_val_is_direct(ks, vbd, copylen))
+        return NULL;
+
+    omlen = vref->vb.vr_complen ? vref->vb.vr_complen : copylen;
+    *len = omlen;
+
+    return vbr_value(vbd, vref->vb.vr_off, omlen);
+}
+
+bool
+kvset_walk_start(
+    struct kvset *ks,
+    const struct kvs_ktuple *kt,
+    const struct key_disc *kdisc,
+    struct kvset_walk *walk)
+{
+    const int i = kvset_kblk_find(ks, kt, kdisc);
+    const struct kvset_kblk *kblk;
+
+    if (i < 0)
+        return false;
+
+    kblk = ks->ks_kblks + i;
+    if (HSE_UNLIKELY(!kblk->kb_wbt_desc.wbd_n_pages))
+        return false;
+
+    walk->kw_kblk = i;
+    walk->kw_node = kblk->kb_wbt_desc.wbd_root;
+    walk->kw_bloom = true;
+    walk->kw_hash = kvset_bloom_hash(ks, kt);
+    walk->kw_addr = bloom_reader_addr(&kblk->kb_blm_desc, walk->kw_hash);
+
+    return true;
+}
+
+enum kvset_walk_res
+kvset_walk_step(struct kvset *ks, const struct kvs_ktuple *kt, struct kvset_walk *walk)
+{
+    const struct kvset_kblk *kblk = ks->ks_kblks + walk->kw_kblk;
+    const struct wbt_desc *wbd = &kblk->kb_wbt_desc;
+    const void *base = kblk->kb_kblk_desc.map_base;
+
+    if (walk->kw_bloom) {
+        if (!bloom_reader_lookup(&kblk->kb_blm_desc, walk->kw_hash))
+            return KVSET_WALK_MISS;
+
+        walk->kw_bloom = false;
+    } else {
+        size_t kmd_off;
+
+        if (!wbtr_step(base, wbd, kt, &walk->kw_node, &kmd_off))
+            return KVSET_WALK_MISS;
+
+        if (kmd_off) {
+            walk->kw_addr = base + kmd_off;
+            return KVSET_WALK_HIT;
+        }
+    }
+
+    walk->kw_addr = base + (wbd->wbd_first_page + walk->kw_node) * PAGE_SIZE;
+
+    return KVSET_WALK_MORE;
 }
 
 uint64_t

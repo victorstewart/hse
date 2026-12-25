@@ -17,18 +17,30 @@
  * so that clients (such as what we see here) need not have to manage
  * the details.
  */
+
+/* Return the address in the bloom bitmap that decides whether a key with the
+ * given hash is in the set.
+ */
+static HSE_ALWAYS_INLINE const uint8_t *
+bloom_reader_bkt(const struct bloom_desc *desc, uint64_t hash)
+{
+    const size_t bkt = bf_hash2bkt(hash, desc->bd_modulus, desc->bd_bktshift);
+
+    return desc->bd_bitmap + (bkt / PAGE_SIZE) * PAGE_SIZE + (bkt % PAGE_SIZE);
+}
+
 bool
 bloom_reader_lookup(const struct bloom_desc *desc, uint64_t hash)
 {
-    const uint8_t *bitmap = desc->bd_bitmap;
-    size_t bkt;
-
-    if (!bitmap)
+    if (!desc->bd_bitmap)
         return true;
 
-    bkt = bf_hash2bkt(hash, desc->bd_modulus, desc->bd_bktshift);
+    return bf_lookup(
+        hash, bloom_reader_bkt(desc, hash), desc->bd_n_hashes, desc->bd_rotl, desc->bd_bktmask);
+}
 
-    bitmap += (bkt / PAGE_SIZE) * PAGE_SIZE + (bkt % PAGE_SIZE);
-
-    return bf_lookup(hash, bitmap, desc->bd_n_hashes, desc->bd_rotl, desc->bd_bktmask);
+const void *
+bloom_reader_addr(const struct bloom_desc *desc, uint64_t hash)
+{
+    return desc->bd_bitmap ? bloom_reader_bkt(desc, hash) : NULL;
 }

@@ -80,6 +80,29 @@ wbtr_read_vref(
     struct vgmap *vgmap,
     struct kvs_vtuple_ref *vref);
 
+/**
+ * wbtr_step() - Take one step of a lookup, reading only one node
+ * @base:     base address of the block
+ * @wbd:      wbtree descriptor
+ * @kt:       key to search for
+ * @node_num: (in/out) node to read, start with @wbd->wbd_root.  Set to the
+ *            next node if this one was an internal node.
+ * @kmd_off:  (output) if the node was a leaf that has the key, the offset
+ *            from @base of the key's metadata, else zero
+ *
+ * wbtr_read_vref() does the whole lookup at once.  Read-ahead needs to know
+ * what a lookup reads next before the lookup reads it.
+ *
+ * Return: false if the key is not in the tree.
+ */
+bool
+wbtr_step(
+    const void *base,
+    const struct wbt_desc *wbd,
+    const struct kvs_ktuple *kt,
+    uint32_t *node_num,
+    size_t *kmd_off);
+
 merr_t
 wbti_alloc(struct wbti **wbti_out);
 

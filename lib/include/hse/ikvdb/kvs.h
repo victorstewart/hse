@@ -181,6 +181,24 @@ kvs_get(
     enum key_lookup_res *res,
     struct kvs_buf *vbuf);
 
+struct kvs_mget_key;
+struct kvs_mget_buf;
+
+/**
+ * kvs_multi_get() - kvs_get() for up to KVS_MGET_MAX keys at once
+ * @seqno: view seqno if @txn is NULL, which the caller must keep in a viewset
+ *
+ * Returns an error if no key was looked up.  Errors of single keys are in mk_err.
+ */
+merr_t
+kvs_multi_get(
+    struct ikvs *ikvs,
+    struct hse_kvdb_txn *txn,
+    uint64_t seqno,
+    struct kvs_mget_key *mkv,
+    uint mkc,
+    struct kvs_mget_buf *mb);
+
 merr_t
 kvs_del(struct ikvs *ikvs, struct hse_kvdb_txn *txn, struct kvs_ktuple *key, uint64_t seqno);
 

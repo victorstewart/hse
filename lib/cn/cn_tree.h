@@ -24,6 +24,8 @@ struct kvs_buf;
 struct kvs_ktuple;
 struct perfc_set;
 struct query_ctx;
+struct kvs_mget_key;
+struct kvs_mget_buf;
 
 struct cn_tree_node *
 cn_tree_node_lookup(struct cn_tree *tree, const void *key, uint keylen);
@@ -44,6 +46,26 @@ cn_tree_lookup(
     enum key_lookup_res *res,
     struct kvs_buf *kbuf,
     struct kvs_buf *vbuf);
+
+/**
+ * cn_tree_multi_lookup() - look up several keys, reading from media in parallel
+ * @tree: cn tree
+ * @pc:   perfc set for lookups
+ * @seq:  view seqno, which the caller must hold in a viewset
+ * @mkv:  the keys, each with @mk_kt filled in
+ * @mkc:  number of keys, at most KVS_MGET_MAX
+ * @mb:   buffer for the values
+ *
+ * Each key gets the result cn_tree_lookup() would have given it.
+ */
+void
+cn_tree_multi_lookup(
+    struct cn_tree *tree,
+    struct perfc_set *pc,
+    uint64_t seq,
+    struct kvs_mget_key **mkv,
+    uint mkc,
+    struct kvs_mget_buf *mb);
 
 /* MTF_MOCK */
 merr_t

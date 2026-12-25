@@ -31,7 +31,7 @@ size_t kmd_used;
 
 struct wbb *wbb;
 uint wbt_pgc;
-uint max_pgc = 1024;
+uint max_pgc = 1100;
 
 /* Raw list of keys. Use key_iter to iterate through the buffer. */
 struct key_list {
@@ -155,7 +155,7 @@ tree_construct(struct mtf_test_info *lcl_ti, void **tree_out, struct wbt_hdr_omf
         bool added = false;
 
         key2kobj(&ko, k->kdata, k->klen);
-        kmd_add_zval(kmd, &kmd_used, 1);
+        kmd_add_ival(kmd, &kmd_used, 1, &i, 1);
 
         /* [HSE_REVISIT] mapi break initialization of added.
          */
@@ -255,6 +255,37 @@ cursor_verify(
     return 0;
 }
 
+/* Steps must take the same path as a lookup at once, which found @vref if @found. */
+static void
+step_verify(
+    struct mtf_test_info *lcl_ti,
+    const struct kvs_mblk_desc *kbd,
+    const struct wbt_desc *wbd,
+    const struct kvs_ktuple *kt,
+    bool found,
+    const struct kvs_vtuple_ref *vref)
+{
+    uint32_t node = wbd->wbd_root;
+    size_t kmd_off = 0;
+    int steps = 0;
+    bool more;
+
+    do {
+        ASSERT_LT(node, wbd->wbd_n_pages);
+        ASSERT_LT(steps++, 20);
+        more = wbtr_step(kbd->map_base, wbd, kt, &node, &kmd_off);
+    } while (more && !kmd_off);
+
+    ASSERT_EQ(found, more);
+
+    if (found) {
+        /* The value is stored in the metadata, which must be that of the key. */
+        ASSERT_EQ(VTYPE_IVAL, vref->vr_type);
+        ASSERT_GT(vref->vi.vr_data, kbd->map_base + kmd_off);
+        ASSERT_LT(vref->vi.vr_data, kbd->map_base + kmd_off + 8);
+    }
+}
+
 int
 get_verify(struct mtf_test_info *lcl_ti, void *tree, struct wbt_hdr_omf *hdr, struct key_list *kl)
 {
@@ -279,6 +310,7 @@ get_verify(struct mtf_test_info *lcl_ti, void *tree, struct wbt_hdr_omf *hdr, st
     enum key_lookup_res lookup_res;
     struct kvs_vtuple_ref vref;
     struct key_iter *k = kl->buf;
+    char kbuf[HSE_KVS_KEY_LEN_MAX + 1];
 
     k = kl->buf;
     for (i = 0; i < kl->nkeys; i++) {
@@ -298,6 +330,24 @@ get_verify(struct mtf_test_info *lcl_ti, void *tree, struct wbt_hdr_omf *hdr, st
             ASSERT_EQ_RET(FOUND_VAL, lookup_res, 1);
         else
             ASSERT_NE_RET(FOUND_VAL, lookup_res, 1);
+
+        step_verify(lcl_ti, &kbd, &wbd, &kt, found, &vref);
+
+        /* Neighbors of the key, which most likely don't exist */
+        if (k->klen < sizeof(kbuf)) {
+            memcpy(kbuf, k->kdata, k->klen);
+            kbuf[k->klen] = 0;
+            for (int n = -1; n <= 1; n += 2) {
+                kvs_ktuple_init_nohash(&kt, kbuf, k->klen + n);
+                if (k->klen + n < 1)
+                    continue;
+
+                lookup_res = NOT_FOUND;
+                err = wbtr_read_vref(kbd.map_base, &wbd, &kt, 1, &lookup_res, NULL, &vref);
+                ASSERT_EQ_RET(0, err, 1);
+                step_verify(lcl_ti, &kbd, &wbd, &kt, lookup_res == FOUND_VAL, &vref);
+            }
+        }
 
         k = key_iter_next(k);
     }

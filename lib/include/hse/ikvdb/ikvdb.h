@@ -420,6 +420,24 @@ ikvdb_kvs_get(
     struct kvs_buf *vbuf);
 
 /**
+ * ikvdb_kvs_multi_get() - look up several keys
+ *
+ * All keys are read at the same view, that of @txn or else the current one.
+ * Sets entry_err of every entry, returns the first error.
+ */
+struct hse_kvs_multi_get_entry;
+
+merr_t
+ikvdb_kvs_multi_get(
+    struct hse_kvs *kvs,
+    unsigned int flags,
+    struct hse_kvdb_txn *txn,
+    struct hse_kvs_multi_get_entry *entryv,
+    size_t entryc,
+    void *buf,
+    size_t bufsz);
+
+/**
  * ikvdb_kvs_del() - remove the supplied key and associated value from the KVS
  * indexed by opspec->kop_index.
  */

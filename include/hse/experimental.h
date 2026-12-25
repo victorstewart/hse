@@ -94,6 +94,69 @@ hse_kvdb_compact_status_get(struct hse_kvdb *kvdb, struct hse_kvdb_compact_statu
  * @{
  */
 
+/** @brief One key of hse_kvs_multi_get(). */
+struct hse_kvs_multi_get_entry {
+    const void *entry_key; /**< [in] Key. */
+    size_t entry_key_len;  /**< [in] Length of the key. */
+    const void *entry_val; /**< [out] The value, or NULL if it is not in the buffer. */
+    size_t entry_val_len;  /**< [out] Actual length of the value. */
+    bool entry_found;      /**< [out] Whether or not the key was found. */
+    hse_err_t entry_err;   /**< [out] Error status of this key. */
+};
+
+/** @brief Retrieve the values for several keys from the referenced KVS.
+ *
+ * Finds the same values as one hse_kvs_get() for each key.  Differences are:
+ *
+ * - Data that has to be read from media is read for many keys in parallel, except
+ *   for values that are so large that HSE does not read them through the page
+ *   cache (KVS parameter cn_mcache_vmax).
+ * - All keys are read from the same snapshot of the KVS, even if @p txn is
+ *   NULL.
+ *
+ * The values are stored one after the other in @p buf, each at an offset that
+ * is a multiple of eight.  A value that doesn't fit into what is left of the
+ * buffer is not returned.  Its entry then has entry_found set and the actual
+ * length in entry_val_len, but entry_val is NULL.  The value can be retrieved with
+ * hse_kvs_get() or another call.  The order of the values in the buffer is
+ * unspecified, the entries stay in order.
+ *
+ * With @p buf NULL and @p bufsz zero this checks which keys exist and how long
+ * their values are.
+ *
+ * If the call fails for reasons other than the arguments, then every entry has its
+ * own error status, and those without an error are valid.
+ *
+ * @note This function is thread safe.
+ *
+ * <b>Flags:</b>
+ * @arg 0 - Reserved for future use.
+ *
+ * @param kvs: KVS handle.
+ * @param flags: Flags for operation specialization.
+ * @param txn: Transaction context (optional).
+ * @param[in,out] entryv: Keys to retrieve.  The same key may occur more than once.
+ * @param entryc: Number of entries in @p entryv.
+ * @param[in,out] buf: Buffer for the values (optional).
+ * @param bufsz: Size of @p buf.
+ *
+ * @remark @p kvs must not be NULL.
+ * @remark @p entryv must not be NULL unless @p entryc is zero.
+ * @remark entry_key must not be NULL.
+ * @remark entry_key_len must be within the range of [1, HSE_KVS_KEY_LEN_MAX].
+ *
+ * @returns Error status, the first one if several keys failed.
+ */
+hse_err_t
+hse_kvs_multi_get(
+    struct hse_kvs *kvs,
+    unsigned int flags,
+    struct hse_kvdb_txn *txn,
+    struct hse_kvs_multi_get_entry *entryv,
+    size_t entryc,
+    void *buf,
+    size_t bufsz);
+
 /** @brief Number of keys found from a prefix probe operation. */
 enum hse_kvs_pfx_probe_cnt {
     HSE_KVS_PFX_FOUND_ZERO = 0, /**< Zero keys found with prefix. */

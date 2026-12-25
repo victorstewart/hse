@@ -15,6 +15,7 @@
 #include <cjson/cJSON.h>
 #include <cjson/cJSON_Utils.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 #include <hse/experimental.h>
 #include <hse/limits.h>
@@ -29,6 +30,7 @@
 #include <hse/ikvdb/kvdb_health.h>
 #include <hse/ikvdb/kvs_rparams.h>
 #include <hse/ikvdb/limits.h>
+#include <hse/ikvdb/multi_get.h>
 #include <hse/ikvdb/sched_sts.h>
 #include <hse/logging/logging.h>
 #include <hse/mpool/mpool.h>
@@ -1010,6 +1012,56 @@ done:
     return err;
 }
 
+/* Find the newest kvset that has the given key, and where its value is.
+ * The caller must hold ct_lock.  Adds the number of kvsets that did not have
+ * the key to @depth.
+ */
+static HSE_ALWAYS_INLINE merr_t
+cn_tree_find(
+    struct cn_tree *tree,
+    struct kvs_ktuple *kt,
+    const struct key_disc *kdisc,
+    uint64_t seq,
+    enum key_lookup_res *res,
+    struct kvset **kvsetp,
+    struct kvs_vtuple_ref *vref,
+    uint *depth)
+{
+    struct cn_tree_node *node = tree->ct_root;
+
+    while (node) {
+        struct kvset_list_entry *le;
+
+        /* Search kvsets from newest to oldest (head to tail).
+         * If an error occurs or a key is found, return immediately.
+         */
+        list_for_each_entry(le, &node->tn_kvset_list, le_link) {
+            struct kvset *kvset = le->le_kvset;
+            merr_t err;
+
+            err = kvset_lookup_vref(kvset, kt, kdisc, seq, res, vref);
+            if (ev(err))
+                return err;
+
+            if (*res != NOT_FOUND) {
+                if (!atomic_read(&node->tn_readers))
+                    atomic_inc(&node->tn_readers);
+                *kvsetp = kvset;
+                return 0;
+            }
+
+            ++*depth;
+        }
+
+        if (cn_node_isleaf(node))
+            break;
+
+        node = cn_tree_node_lookup(tree, kt->kt_data, kt->kt_len);
+    }
+
+    return 0;
+}
+
 /**
  * cn_tree_lookup() - search cn tree for a key
  * @tree: cn tree
@@ -1031,10 +1083,11 @@ cn_tree_lookup(
     struct kvs_buf *kbuf,
     struct kvs_buf *vbuf)
 {
-    enum kvdb_perfc_sidx_cnget pc_cidx;
-    struct cn_tree_node *node;
+    struct kvs_vtuple_ref vref;
     struct key_disc kdisc;
+    struct kvset *kvset = NULL;
     uint64_t pc_start;
+    uint pc_cidx;
     void *lock;
     merr_t err;
 
@@ -1051,38 +1104,9 @@ cn_tree_lookup(
     key_disc_init(kt->kt_data, kt->kt_len, &kdisc);
 
     rmlock_rlock(&tree->ct_lock, &lock);
-    node = tree->ct_root;
-    err = 0;
-
-    while (node) {
-        struct kvset_list_entry *le;
-
-        /* Search kvsets from newest to oldest (head to tail).
-         * If an error occurs or a key is found, return immediately.
-         */
-        list_for_each_entry(le, &node->tn_kvset_list, le_link) {
-            struct kvset *kvset = le->le_kvset;
-
-            err = kvset_lookup(kvset, kt, &kdisc, seq, res, vbuf);
-            if (err)
-                goto done;
-
-            if (*res != NOT_FOUND) {
-                if (!atomic_read(&node->tn_readers))
-                    atomic_inc(&node->tn_readers);
-                goto done;
-            }
-
-            pc_cidx++;
-        }
-
-        if (cn_node_isleaf(node))
-            break;
-
-        node = cn_tree_node_lookup(tree, kt->kt_data, kt->kt_len);
-    }
-
-done:
+    err = cn_tree_find(tree, kt, &kdisc, seq, res, &kvset, &vref, &pc_cidx);
+    if (!err && *res == FOUND_VAL)
+        err = kvset_lookup_val(kvset, &vref, vbuf);
     rmlock_runlock(lock);
 
     if (pc_start > 0) {
@@ -1097,6 +1121,292 @@ done:
     perfc_inc(pc, *res);
 
     return err;
+}
+
+/* Reading memory takes a microsecond or two, reading media takes many times that.
+ */
+#define CN_MGET_SLOW_NS (20000)
+
+/* State of one key of a multi-get.  The first three members are the position of
+ * the key's walk through the tree.
+ */
+struct cn_mget {
+    struct cn_tree_node *mg_node;
+    struct kvset_list_entry *mg_le;
+    struct kvset_walk mg_walk;
+    struct kvset *mg_kvset;
+    struct kvs_vtuple_ref mg_vref;
+    struct kvs_mget_key *mg_mk;
+};
+
+/* Go to the next kvset whose key range includes the key, in the order of
+ * cn_tree_find().
+ */
+static bool
+cn_mget_next(struct cn_tree *tree, struct cn_mget *mg)
+{
+    const struct kvs_ktuple *kt = &mg->mg_mk->mk_kt;
+
+    while (mg->mg_node) {
+        struct cn_tree_node *node = mg->mg_node;
+
+        mg->mg_le = mg->mg_le
+            ? list_next_entry_or_null(mg->mg_le, le_link, &node->tn_kvset_list)
+            : list_first_entry_or_null(&node->tn_kvset_list, struct kvset_list_entry, le_link);
+        if (!mg->mg_le) {
+            mg->mg_node =
+                cn_node_isleaf(node) ? NULL : cn_tree_node_lookup(tree, kt->kt_data, kt->kt_len);
+            continue;
+        }
+
+        if (kvset_walk_start(mg->mg_le->le_kvset, kt, &mg->mg_mk->mk_kdisc, &mg->mg_walk))
+            return true;
+    }
+
+    return false;
+}
+
+static bool
+cn_mget_first(struct cn_tree *tree, struct cn_mget *mg)
+{
+    mg->mg_node = tree->ct_root;
+    mg->mg_le = NULL;
+
+    return cn_mget_next(tree, mg);
+}
+
+/* Start to read a memory mapped range from media, and don't wait for it.  That
+ * is only a hint, therefore errors don't matter.
+ */
+static void
+cn_mget_willneed(const void *ptr, size_t len, uintptr_t *last)
+{
+    /* The kernel may cut a request at the readahead limit of the device. */
+    const size_t chunk = 128 * 1024;
+    const uintptr_t end = PAGE_ALIGN((uintptr_t)ptr + len);
+    uintptr_t addr = (uintptr_t)ptr & PAGE_MASK;
+
+    /* Neighboring keys often need the same page. */
+    if (addr == *last && end - addr == PAGE_SIZE)
+        return;
+
+    *last = addr;
+
+    for (; addr < end; addr += chunk)
+        madvise((void *)addr, min_t(size_t, end - addr, chunk), MADV_WILLNEED);
+}
+
+/* Read the parts of the index from media that cn_tree_find() is going to need.
+ *
+ * Every round starts one read for each key, and only then waits for them.  That
+ * way all keys together take about as long as the one that needs most reads.
+ */
+static void
+cn_mget_readahead_index(struct cn_tree *tree, struct cn_mget *mgv, uint mgc)
+{
+    struct cn_mget *activev[KVS_MGET_MAX];
+    uintptr_t last = 0;
+    uint active = 0;
+
+    /* A key may need the bloom filters of many kvsets, get all of them at once. */
+    for (uint i = 0; i < mgc; i++) {
+        struct cn_mget *mg = mgv + i;
+
+        for (bool more = cn_mget_first(tree, mg); more; more = cn_mget_next(tree, mg)) {
+            if (mg->mg_walk.kw_addr)
+                cn_mget_willneed(mg->mg_walk.kw_addr, 1, &last);
+        }
+
+        if (cn_mget_first(tree, mg))
+            activev[active++] = mg;
+    }
+
+    while (active > 0) {
+        uint n = 0;
+
+        for (uint i = 0; i < active; i++) {
+            struct cn_mget *mg = activev[i];
+            enum kvset_walk_res res;
+
+            do {
+                res = kvset_walk_step(mg->mg_le->le_kvset, &mg->mg_mk->mk_kt, &mg->mg_walk);
+            } while (res == KVSET_WALK_MISS && cn_mget_next(tree, mg));
+
+            if (res == KVSET_WALK_MISS)
+                continue;
+
+            cn_mget_willneed(mg->mg_walk.kw_addr, 1, &last);
+            if (res == KVSET_WALK_MORE)
+                activev[n++] = mg;
+        }
+
+        active = n;
+    }
+}
+
+/* Get the memory that cn_tree_find() reads first for each key into the CPU caches.
+ * It most likely isn't there, and waiting for it takes much of the time of a
+ * lookup if the kvsets are in memory.
+ */
+static void
+cn_mget_prefetch_index(struct cn_tree *tree, struct cn_mget *mgv, uint mgc)
+{
+    for (uint i = 0; i < mgc; i++) {
+        struct cn_mget *mg = mgv + i;
+
+        for (bool more = cn_mget_first(tree, mg); more; more = cn_mget_next(tree, mg))
+            __builtin_prefetch(mg->mg_walk.kw_addr);
+    }
+}
+
+/* Get the values that were found from media or, if they should be there already,
+ * from memory.
+ */
+static void
+cn_mget_readahead_vals(struct cn_mget *mgv, uint mgc, uint32_t vbufsz, bool media)
+{
+    uintptr_t last = 0;
+
+    for (uint i = 0; i < mgc; i++) {
+        struct cn_mget *mg = mgv + i;
+        const void *addr;
+        size_t len;
+
+        if (mg->mg_mk->mk_err || mg->mg_mk->mk_res != FOUND_VAL)
+            continue;
+
+        addr = kvset_val_addr(mg->mg_kvset, &mg->mg_vref, vbufsz, &len);
+        if (!addr)
+            continue;
+
+        if (media) {
+            cn_mget_willneed(addr, len, &last);
+        } else {
+            for (size_t off = 0; off < min_t(size_t, len, 4 * HSE_ACP_LINESIZE);
+                 off += HSE_ACP_LINESIZE)
+                __builtin_prefetch(addr + off);
+        }
+    }
+}
+
+/* Whether this thread had to read memory mapped data from media since @start,
+ * which is updated.
+ */
+static bool
+cn_mget_is_slow(uint64_t *start)
+{
+    static thread_local long majflt;
+    const uint64_t now = get_cycles();
+    const bool slow = cycles_to_nsecs(now - *start) > CN_MGET_SLOW_NS;
+    struct rusage ru = {};
+    bool res;
+
+    *start = now;
+
+    if (HSE_LIKELY(!slow))
+        return false;
+
+    /* It took long, but that has other reasons as well. */
+    getrusage(RUSAGE_THREAD, &ru);
+    res = ru.ru_majflt != majflt;
+    majflt = ru.ru_majflt;
+
+    return res;
+}
+
+static long
+cn_mget_inblock(void)
+{
+    struct rusage ru = {};
+
+    getrusage(RUSAGE_THREAD, &ru);
+
+    return ru.ru_inblock;
+}
+
+void
+cn_tree_multi_lookup(
+    struct cn_tree *tree,
+    struct perfc_set *pc,
+    uint64_t seq,
+    struct kvs_mget_key **mkv,
+    uint mkc,
+    struct kvs_mget_buf *mb)
+{
+    struct cn_mget mgv[KVS_MGET_MAX];
+    long inblock = 0;
+    uint64_t start;
+    void *lock;
+    bool media;
+
+    INVARIANT(mkc <= KVS_MGET_MAX);
+
+    for (uint i = 0; i < mkc; i++) {
+        key_disc_init(mkv[i]->mk_kt.kt_data, mkv[i]->mk_kt.kt_len, &mkv[i]->mk_kdisc);
+        mgv[i].mg_mk = mkv[i];
+    }
+
+    rmlock_rlock(&tree->ct_lock, &lock);
+
+    /* Assume that data is in memory, unless the last keys had to be read from
+     * media, or until one of these keys does.
+     */
+    media = mkc > 1 && atomic_read(&tree->ct_mget_media);
+    if (media) {
+        inblock = cn_mget_inblock();
+        cn_mget_readahead_index(tree, mgv, mkc);
+    } else {
+        cn_mget_prefetch_index(tree, mgv, mkc);
+    }
+
+    /* The first pass only finds out where the values are. */
+    start = get_cycles();
+
+    for (uint i = 0; i < mkc; i++) {
+        struct kvs_mget_key *mk = mkv[i];
+        uint depth = 0;
+
+        mk->mk_res = NOT_FOUND;
+        mk->mk_err = cn_tree_find(
+            tree, &mk->mk_kt, &mk->mk_kdisc, seq, &mk->mk_res, &mgv[i].mg_kvset, &mgv[i].mg_vref,
+            &depth);
+
+        perfc_inc(pc, mk->mk_res);
+
+        if (!media && i + 1 < mkc && cn_mget_is_slow(&start)) {
+            media = true;
+            inblock = cn_mget_inblock();
+            cn_mget_readahead_index(tree, mgv + i + 1, mkc - i - 1);
+        }
+    }
+
+    /* The second pass copies them. */
+    cn_mget_readahead_vals(mgv, mkc, kvs_mget_buf_avail(mb), media);
+
+    start = get_cycles();
+
+    for (uint i = 0; i < mkc; i++) {
+        struct kvs_mget_key *mk = mkv[i];
+
+        kvs_mget_buf_get(mb, mk);
+
+        if (mk->mk_err || mk->mk_res != FOUND_VAL)
+            continue;
+
+        mk->mk_err = kvset_lookup_val(mgv[i].mg_kvset, &mgv[i].mg_vref, &mk->mk_vbuf);
+        kvs_mget_buf_put(mb, mk);
+
+        if (!media && i + 1 < mkc && cn_mget_is_slow(&start)) {
+            media = true;
+            inblock = cn_mget_inblock();
+            cn_mget_readahead_vals(mgv + i + 1, mkc - i - 1, kvs_mget_buf_avail(mb), true);
+        }
+    }
+
+    rmlock_runlock(lock);
+
+    if (media)
+        atomic_set(&tree->ct_mget_media, cn_mget_inblock() != inblock);
 }
 
 bool

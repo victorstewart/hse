@@ -1293,6 +1293,54 @@ hse_kvs_get(
     return 0;
 }
 
+hse_err_t
+hse_kvs_multi_get(
+    struct hse_kvs *handle,
+    const unsigned int flags,
+    struct hse_kvdb_txn * const txn,
+    struct hse_kvs_multi_get_entry *entryv,
+    const size_t entryc,
+    void *buf,
+    const size_t bufsz)
+{
+    merr_t err;
+
+    if (HSE_UNLIKELY(!handle || (!entryv && entryc > 0) || flags != 0))
+        return merr(EINVAL);
+
+    if (HSE_UNLIKELY(!buf && bufsz > 0))
+        return merr(EINVAL);
+
+    for (size_t i = 0; i < entryc; i++) {
+        if (HSE_UNLIKELY(!entryv[i].entry_key))
+            return merr(EINVAL);
+
+        if (HSE_UNLIKELY(entryv[i].entry_key_len > HSE_KVS_KEY_LEN_MAX))
+            return merr(ENAMETOOLONG);
+
+        if (HSE_UNLIKELY(entryv[i].entry_key_len == 0))
+            return merr(ENOENT);
+    }
+
+    if (entryc == 0)
+        return 0;
+
+    err = ikvdb_kvs_multi_get(handle, flags, txn, entryv, entryc, buf, bufsz);
+    if (ev(err))
+        return err;
+
+    if (perfc_ison(&kvdb_pc, PERFC_RA_KVDBOP_KVS_GET)) {
+        size_t bytes = 0;
+
+        for (size_t i = 0; i < entryc; i++)
+            bytes += entryv[i].entry_val_len;
+
+        perfc_add2(&kvdb_pc, PERFC_RA_KVDBOP_KVS_GET, entryc, PERFC_RA_KVDBOP_KVS_GETB, bytes);
+    }
+
+    return 0;
+}
+
 /**
  * hse_kvs_delete() - remove the supplied key and associated value from the KVS
  */

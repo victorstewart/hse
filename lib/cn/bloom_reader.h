@@ -45,4 +45,12 @@ struct bloom_desc {
 bool
 bloom_reader_lookup(const struct bloom_desc *desc, uint64_t hash);
 
+/**
+ * bloom_reader_addr() - address bloom_reader_lookup() reads for this hash
+ *
+ * Return: NULL if there is no bloom filter, in which case a lookup reads nothing.
+ */
+const void *
+bloom_reader_addr(const struct bloom_desc *desc, uint64_t hash);
+
 #endif
