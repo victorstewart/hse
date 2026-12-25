@@ -42,12 +42,13 @@ struct kvdb_ctxn {
  * struct kvdb_ctxn_bind - used to bind cursors and transactions
  * @b_ctxn:     pointer to originating transaction; invalid when null
  * @b_gen:      generation count; if mismatch, must update
- * @b_ref:      reference counts; last one in frees
+ * @b_epoch:    incremented each time the transaction handle begins a transaction;
+ *              if mismatch, the transaction that the cursor belongs to is over
  */
 struct kvdb_ctxn_bind {
     struct kvdb_ctxn *b_ctxn;
     atomic_ulong b_gen;
-    atomic_int b_ref;
+    atomic_ulong b_epoch;
 };
 
 /* MTF_MOCK */
@@ -127,10 +128,6 @@ kvdb_ctxn_get_seqnoref(struct kvdb_ctxn *txn);
 /* MTF_MOCK */
 struct kvdb_ctxn_bind *
 kvdb_ctxn_cursor_bind(struct kvdb_ctxn *txn);
-
-/* MTF_MOCK */
-void
-kvdb_ctxn_cursor_unbind(struct kvdb_ctxn_bind *bind);
 
 /* -- list of allocated transactions -- */
 /* MTF_MOCK */

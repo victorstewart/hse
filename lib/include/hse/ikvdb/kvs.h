@@ -46,6 +46,7 @@ struct hse_kvs_cursor {
     struct kvdb_kvs *kc_kvs;
     struct kvdb_ctxn_bind *kc_bind;
     uint64_t kc_gen;
+    uint64_t kc_epoch;
     uint64_t kc_seq;
     uint64_t kc_create_time;
     volatile bool kc_on_list;

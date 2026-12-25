@@ -5,6 +5,7 @@
 tests = {
     'crash_recovery_test': {},
     'cursor_api_test': {},
+    'cursor_concurrency_test': {},
     'cursor_reuse_test': {},
     'error_api_test': {},
     'hse_api_test': {},
@@ -34,6 +35,7 @@ tests = {
     },
     'prefix_delete_test': {},
     'transaction_api_test': {},
+    'txn_cursor_test': {},
 }
 
 foreach t, params : tests

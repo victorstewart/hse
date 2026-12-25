@@ -2660,20 +2660,6 @@ cursor_view_acquire(struct hse_kvs_cursor *cur, uint64_t *tseqnop)
     return err;
 }
 
-static merr_t
-cursor_unbind_txn(struct hse_kvs_cursor *cur)
-{
-    struct kvdb_ctxn_bind *bind = cur->kc_bind;
-
-    if (bind) {
-        cur->kc_gen = -1;
-        cur->kc_bind = 0;
-        kvdb_ctxn_cursor_unbind(bind);
-    }
-
-    return 0;
-}
-
 merr_t
 ikvdb_kvs_cursor_create(
     struct hse_kvs *handle,
@@ -2734,7 +2720,11 @@ ikvdb_kvs_cursor_create(
 
     cur->kc_kvs = kk;
     cur->kc_gen = 0;
-    cur->kc_bind = ctxn ? kvdb_ctxn_cursor_bind(ctxn) : NULL;
+    cur->kc_bind = NULL;
+    if (ctxn) {
+        cur->kc_bind = kvdb_ctxn_cursor_bind(ctxn);
+        cur->kc_epoch = atomic_read(&cur->kc_bind->b_epoch);
+    }
 
     /* Temporarily lock a view until this cursor gets refs on cn kvsets. */
     err = cursor_view_acquire(cur, &tseqno);
@@ -2822,11 +2812,12 @@ cursor_refresh(struct hse_kvs_cursor *cur)
     merr_t err = 0;
     int up = 0;
 
-    if (!bind->b_ctxn) {
-        /* canceled: txn was committed or aborted since last look */
-        err = cursor_unbind_txn(cur);
-        if (ev(err))
-            return err;
+    if (!bind->b_ctxn || atomic_read(&bind->b_epoch) != cur->kc_epoch) {
+        /* canceled: txn was committed or aborted since last look, and
+         * its handle may already be in use for the next one
+         */
+        cur->kc_gen = -1;
+        cur->kc_bind = NULL;
         ++up;
 
     } else if (atomic_read(&bind->b_gen) != cur->kc_gen) {
@@ -2977,8 +2968,6 @@ ikvdb_kvs_cursor_destroy(struct hse_kvs_cursor *cur)
     pkvsl_pc = cur->kc_pkvsl_pc;
     tstart = perfc_lat_start(pkvsl_pc);
     ctime = cur->kc_create_time;
-
-    cursor_unbind_txn(cur);
 
     perfc_dec(&kvdb_metrics_pc, PERFC_BA_KVDBMETRICS_CURCNT);
 

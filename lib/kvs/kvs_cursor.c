@@ -867,8 +867,6 @@ kvs_cursor_destroy(struct hse_kvs_cursor *handle)
 {
     struct kvs_cursor_impl *cursor = (void *)handle;
 
-    if (handle->kc_bind)
-        kvdb_ctxn_cursor_unbind(handle->kc_bind);
     if (cursor->kci_c0cur)
         c0_cursor_destroy(cursor->kci_c0cur);
     if (cursor->kci_lccur)

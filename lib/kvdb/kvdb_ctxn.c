@@ -102,33 +102,6 @@ kvdb_ctxn_unlock_impl(struct kvdb_ctxn_impl *ctxn)
 }
 
 static inline void
-kvdb_ctxn_bind_putref(struct kvdb_ctxn_bind *bind)
-{
-    int refcnt;
-    struct kvdb_ctxn *bind_ctxn = bind->b_ctxn;
-
-    if (kvdb_ctxn_trylock_impl(kvdb_ctxn_h2r(bind->b_ctxn)) != 0)
-        return;
-
-    refcnt = atomic_dec_return(&bind->b_ref);
-    assert(refcnt >= 0);
-    if (refcnt == 0)
-        bind->b_ctxn = NULL;
-
-    kvdb_ctxn_unlock_impl(kvdb_ctxn_h2r(bind_ctxn));
-}
-
-static inline void
-kvdb_ctxn_bind_getref(struct kvdb_ctxn_bind *bind)
-{
-    if (kvdb_ctxn_trylock_impl(kvdb_ctxn_h2r(bind->b_ctxn)) != 0)
-        return;
-
-    atomic_inc(&bind->b_ref);
-    kvdb_ctxn_unlock_impl(kvdb_ctxn_h2r(bind->b_ctxn));
-}
-
-static inline void
 kvdb_ctxn_bind_invalidate(struct kvdb_ctxn_bind *bind)
 {
     atomic_inc(&bind->b_gen);
@@ -199,7 +172,6 @@ kvdb_ctxn_reaper(struct work_struct *work)
      * to finish reading.
      */
     list_for_each_entry_safe(ctxn, next, &freelist, ctxn_free_link) {
-        kvdb_ctxn_cursor_unbind(&ctxn->ctxn_bind);
         mutex_destroy(&ctxn->ctxn_lock);
         free(ctxn);
         ev(1);
@@ -268,7 +240,6 @@ kvdb_ctxn_set_remove(struct kvdb_ctxn_set *handle, struct kvdb_ctxn_impl *ctxn)
     mutex_unlock(&kvdb_ctxn_set->ktn_list_mutex);
 
     if (!delay_free) {
-        kvdb_ctxn_cursor_unbind(&ctxn->ctxn_bind);
         mutex_destroy(&ctxn->ctxn_lock);
         free(ctxn);
     }
@@ -376,6 +347,7 @@ kvdb_ctxn_begin(struct kvdb_ctxn *handle)
     ctxn->ctxn_begin_ts = get_time_ns();
     ctxn->ctxn_can_insert = 0;
     ctxn->ctxn_seqref = HSE_SQNREF_UNDEFINED;
+    atomic_inc(&ctxn->ctxn_bind.b_epoch);
     ctxn->ctxn_bind.b_ctxn = &ctxn->ctxn_inner_handle;
     ctxn->ctxn_expired = false;
 
@@ -791,22 +763,8 @@ struct kvdb_ctxn_bind *
 kvdb_ctxn_cursor_bind(struct kvdb_ctxn *handle)
 {
     struct kvdb_ctxn_impl *ctxn = kvdb_ctxn_h2r(handle);
-    struct kvdb_ctxn_bind *bind;
 
-    bind = &ctxn->ctxn_bind;
-    if (bind->b_ctxn)
-        kvdb_ctxn_bind_getref(bind);
-
-    return bind;
-}
-
-void
-kvdb_ctxn_cursor_unbind(struct kvdb_ctxn_bind *bind)
-{
-    bool x = !!bind->b_ctxn;
-
-    if (x)
-        kvdb_ctxn_bind_putref(bind);
+    return &ctxn->ctxn_bind;
 }
 
 merr_t
