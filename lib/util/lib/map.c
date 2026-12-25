@@ -20,7 +20,7 @@ struct map_node {
 struct map_mem_block {
     struct list_head link;
     struct map_node mem[];
-} HSE_ALIGNED(64);
+};
 
 /* A dictionary with uint64_t keys and uintptr_t values.
  * Memory is allocated in blocks to amortize the allocation overhead of

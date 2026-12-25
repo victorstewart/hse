@@ -1167,7 +1167,8 @@ kvs_cursor_val_copy(
         if (ev(outlen != min_t(uint64_t, kvs_vtuple_vlen(vt), bufsz)))
             return merr(EBUG);
 
-    } else {
+    } else if (kvs_vtuple_vlen(vt) > 0) {
+        /* The data of an empty value may be NULL. */
         memcpy(buf, vt->vt_data, min_t(uint64_t, kvs_vtuple_vlen(vt), bufsz));
     }
 
