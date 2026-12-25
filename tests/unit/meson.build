@@ -57,6 +57,7 @@ components = {
         'cn_ingest_test': {},
         'cn_mblock_test': {},
         'cn_open_test': {},
+        'cn_metrics_test': {},
         'cn_perfc_test': {},
         'cn_tree_test': {},
         'csched_sp3_test': {

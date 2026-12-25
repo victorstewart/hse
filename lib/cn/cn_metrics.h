@@ -204,8 +204,8 @@ cn_ns_samp(const struct cn_node_stats *ns)
 
 struct cn_merge_stats_ops {
     uint64_t op_size;
+    uint64_t op_time; //<! nanoseconds
     uint32_t op_cnt;
-    uint32_t op_time;
 };
 
 static inline void
@@ -213,7 +213,13 @@ count_ops(struct cn_merge_stats_ops *op, uint32_t count, uint64_t size, uint64_t
 {
     op->op_size += size;
     op->op_cnt += count;
-    op->op_time += time / 1000000;
+    op->op_time += time;
+}
+
+static inline uint64_t
+cn_merge_stats_ops_ms(const struct cn_merge_stats_ops *op)
+{
+    return op->op_time / 1000000;
 }
 
 /**
@@ -256,10 +262,7 @@ cn_merge_stats_ops_diff(
 {
     s->op_size = a->op_size - b->op_size;
     s->op_cnt = a->op_cnt - b->op_cnt;
-    if (a->op_time >= b->op_time)
-        s->op_time = a->op_time - b->op_time;
-    else
-        s->op_time = a->op_time + (UINT32_MAX - b->op_time);
+    s->op_time = a->op_time - b->op_time;
 }
 
 static inline void

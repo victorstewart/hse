@@ -422,30 +422,30 @@ sp3_log_progress(struct cn_compaction_work *w, struct cn_merge_stats *ms, bool f
         "cnid=%lu nodeid=%lu leaf=%u pct=%3.1f "
         "vrd_eff=%.3f "
         "kblk_alloc_ops=%u kblk_alloc_sz=%ld "
-        "kblk_alloc_ms=%u kblk_write_ops=%u kblk_write_sz=%ld "
-        "kblk_write_ms=%u vblk_alloc_ops=%u vblk_alloc_sz=%ld "
-        "vblk_alloc_ms=%u vblk_write_ops=%u vblk_write_sz=%ld "
-        "vblk_write_ms=%u vblk_read1_ops=%u vblk_read1_sz=%ld "
-        "vblk_read1_ms=%u vblk_read1wait_ops=%u vblk_read1wait_ms=%u "
-        "vblk_read2_ops=%u vblk_read2_sz=%ld vblk_read2_ms=%u "
-        "vblk_read2wait_ops=%u vblk_read2wait_ms=%u "
-        "kblk_write_ops=%u kblk_write_sz=%ld kblk_write_ms=%u "
-        "kblk_readwait_ops=%u kblk_readwait_ms=%u "
+        "kblk_alloc_ms=%lu kblk_write_ops=%u kblk_write_sz=%ld "
+        "kblk_write_ms=%lu vblk_alloc_ops=%u vblk_alloc_sz=%ld "
+        "vblk_alloc_ms=%lu vblk_write_ops=%u vblk_write_sz=%ld "
+        "vblk_write_ms=%lu vblk_read1_ops=%u vblk_read1_sz=%ld "
+        "vblk_read1_ms=%lu vblk_read1wait_ops=%u vblk_read1wait_ms=%lu "
+        "vblk_read2_ops=%u vblk_read2_sz=%ld vblk_read2_ms=%lu "
+        "vblk_read2wait_ops=%u vblk_read2wait_ms=%lu "
+        "kblk_write_ops=%u kblk_write_sz=%ld kblk_write_ms=%lu "
+        "kblk_readwait_ops=%u kblk_readwait_ms=%lu "
         "vblk_dbl_reads=%ld "
         "queue_us=%lu prep_us=%lu build_us=%lu commit_us=%lu",
         msg_type, w->cw_job.sj_id, cn_action2str(w->cw_action), cn_rule2str(w->cw_rule),
         w->cw_tree->cnid, w->cw_node->tn_nodeid, (uint)cn_node_isleaf(w->cw_node), 100 * progress,
         vblk_read_efficiency,
-        ms->ms_kblk_alloc.op_cnt, ms->ms_kblk_alloc.op_size,
-        ms->ms_kblk_alloc.op_time, ms->ms_kblk_write.op_cnt, ms->ms_kblk_write.op_size,
-        ms->ms_kblk_write.op_time, ms->ms_vblk_alloc.op_cnt, ms->ms_vblk_alloc.op_size,
-        ms->ms_vblk_alloc.op_time, ms->ms_vblk_write.op_cnt, ms->ms_vblk_write.op_size,
-        ms->ms_vblk_write.op_time, ms->ms_vblk_read1.op_cnt, ms->ms_vblk_read1.op_size,
-        ms->ms_vblk_read1.op_time, ms->ms_vblk_read1_wait.op_cnt, ms->ms_vblk_read1_wait.op_time,
-        ms->ms_vblk_read2.op_cnt, ms->ms_vblk_read2.op_size, ms->ms_vblk_read2.op_time,
-        ms->ms_vblk_read2_wait.op_cnt, ms->ms_vblk_read2_wait.op_time,
-        ms->ms_kblk_read.op_cnt, ms->ms_kblk_read.op_size, ms->ms_kblk_read.op_time,
-        ms->ms_kblk_read_wait.op_cnt, ms->ms_kblk_read_wait.op_time,
+        ms->ms_kblk_alloc.op_cnt, ms->ms_kblk_alloc.op_size, cn_merge_stats_ops_ms(&ms->ms_kblk_alloc),
+        ms->ms_kblk_write.op_cnt, ms->ms_kblk_write.op_size, cn_merge_stats_ops_ms(&ms->ms_kblk_write),
+        ms->ms_vblk_alloc.op_cnt, ms->ms_vblk_alloc.op_size, cn_merge_stats_ops_ms(&ms->ms_vblk_alloc),
+        ms->ms_vblk_write.op_cnt, ms->ms_vblk_write.op_size, cn_merge_stats_ops_ms(&ms->ms_vblk_write),
+        ms->ms_vblk_read1.op_cnt, ms->ms_vblk_read1.op_size, cn_merge_stats_ops_ms(&ms->ms_vblk_read1),
+        ms->ms_vblk_read1_wait.op_cnt, cn_merge_stats_ops_ms(&ms->ms_vblk_read1_wait),
+        ms->ms_vblk_read2.op_cnt, ms->ms_vblk_read2.op_size, cn_merge_stats_ops_ms(&ms->ms_vblk_read2),
+        ms->ms_vblk_read2_wait.op_cnt, cn_merge_stats_ops_ms(&ms->ms_vblk_read2_wait),
+        ms->ms_kblk_read.op_cnt, ms->ms_kblk_read.op_size, cn_merge_stats_ops_ms(&ms->ms_kblk_read),
+        ms->ms_kblk_read_wait.op_cnt, cn_merge_stats_ops_ms(&ms->ms_kblk_read_wait),
         ms->ms_vblk_wasted_reads, qt, pt, bt, ct);
     // clang-format on
 }
