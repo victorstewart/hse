@@ -32,6 +32,7 @@ tests = {
         ],
         'link_args': syscall_fault_link_args,
     },
+    'prefix_delete_test': {},
     'transaction_api_test': {},
 }
 

@@ -1017,6 +1017,10 @@ kvset_kblk_start(struct kvset *ks, const void *key, int len, bool reverse)
     struct key_disc kdisc;
     int rc, i;
 
+    /* A kvset with nothing but prefix tombstones has no kblocks. */
+    if (ks->ks_st.kst_kblks == 0)
+        return reverse ? KVSET_MISS_KEY_TOO_SMALL : KVSET_MISS_KEY_TOO_LARGE;
+
     /* len == 0 ==> full scan */
     if (len == 0)
         return reverse ? ks->ks_st.kst_kblks - 1 : 0;
@@ -2920,7 +2924,6 @@ kvset_iter_seek(struct kv_iterator *handle, const void *key, int32_t len, bool *
 {
     struct kvset_iterator *iter = handle_to_kvset_iter(handle);
     struct kvset *ks = iter->ks;
-    struct kvset_kblk *kblk;
     struct kvs_ktuple kt;
     merr_t err;
     int start;
@@ -2939,7 +2942,13 @@ kvset_iter_seek(struct kv_iterator *handle, const void *key, int32_t len, bool *
             cmp = keycmp(key, len, ks->ks_minkey, ks->ks_minklen);
             cmp = -cmp;
         } else {
-            cmp = keycmp(key, len, ks->ks_maxkey, ks->ks_maxklen);
+            /* A ptomb is smaller than the keys that it hides.  Do not miss it if it is the largest
+             * key of the kvset.
+             */
+            if (kvset_has_ptree(ks))
+                cmp = keycmp(key, min_t(uint, len, ks->ks_pfx_len), ks->ks_maxkey, ks->ks_maxklen);
+            else
+                cmp = keycmp(key, len, ks->ks_maxkey, ks->ks_maxklen);
         }
 
         if (cmp > 0) {
@@ -3014,9 +3023,12 @@ kvset_iter_seek(struct kv_iterator *handle, const void *key, int32_t len, bool *
     }
 
     iter->curr_kblk = start;
-    kblk = &ks->ks_kblks[iter->curr_kblk];
 
     if (!iter->wbti_meta.eof) {
+        struct kvset_kblk *kblk = &ks->ks_kblks[start];
+
+        assert(start >= 0 && start < ks->ks_st.kst_kblks);
+
         if (!wbti)
             err = wbti_alloc(&wbti);
         if (ev(err)) {
