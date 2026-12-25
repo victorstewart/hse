@@ -9,10 +9,12 @@
 #include <hse/ikvdb/cndb.h>
 #include <hse/logging/logging.h>
 #include <hse/mpool/mpool.h>
+#include <hse/util/condvar.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/list.h>
 #include <hse/util/mutex.h>
 #include <hse/util/page.h>
+#include <hse/util/workqueue.h>
 
 #include "wal.h"
 #include "wal_file.h"
@@ -29,6 +31,13 @@
 #define WAL_ZERO_LEN (1l << MB_SHIFT)
 #define WAL_ZERO_LOW (WAL_ZERO_LEN / 4)
 
+enum wal_zero_state {
+    WAL_ZERO_IDLE = 0,
+    WAL_ZERO_QUEUED,
+    WAL_ZERO_CANCELED, /* still queued, but has nothing to do */
+    WAL_ZERO_BUSY,
+};
+
 struct wal_fileset {
     struct mutex lock HSE_ACP_ALIGNED;
     struct list_head active;
@@ -44,7 +53,9 @@ struct wal_fileset {
     merr_t err;
     void *repbuf;
 
-    struct mpool_mbio *mbio;
+    struct mutex zlock; /* protects zstate, and zoff and zend while it is not idle */
+    struct cv zcv;
+    struct workqueue_struct *zerowq;
     char *zeroes;
 };
 
@@ -63,7 +74,8 @@ struct wal_file {
     char *addr;
     int fileid;
     bool close;
-    struct mpool_mbio_tag ztag; /* write of zeroes from zoff to zend */
+    struct work_struct zwork; /* writes zeroes from zoff to zend */
+    enum wal_zero_state zstate;
     off_t zoff;
     off_t zend;
     char name[WAL_FILE_NAME_LEN_MAX];
@@ -198,6 +210,8 @@ wal_fileset_open(
 
     memset(wfset, 0, sizeof(*wfset));
     mutex_init(&wfset->lock);
+    mutex_init(&wfset->zlock);
+    cv_init(&wfset->zcv);
     INIT_LIST_HEAD(&wfset->active);
     INIT_LIST_HEAD(&wfset->complete);
     INIT_LIST_HEAD(&wfset->replay);
@@ -229,56 +243,123 @@ wal_fileset_close(
 
     if (wfset->zeroes)
         munmap(wfset->zeroes, WAL_ZERO_LEN);
+    cv_destroy(&wfset->zcv);
+    mutex_destroy(&wfset->zlock);
     mutex_destroy(&wfset->lock);
     free(wfset);
 }
 
 void
-wal_fileset_mbio_set(struct wal_fileset *wfset, struct mpool_mbio *mbio)
+wal_fileset_zerowq_set(struct wal_fileset *wfset, struct workqueue_struct *wq)
 {
-    if (mbio && !wfset->zeroes) {
+    if (wq && !wfset->zeroes) {
         void *mem = mmap(NULL, WAL_ZERO_LEN, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
         if (mem != MAP_FAILED)
             wfset->zeroes = mem;
     }
 
-    wfset->mbio = mbio;
+    wfset->zerowq = wq;
+}
+
+static void
+wal_file_zero_worker(struct work_struct *work)
+{
+    struct wal_file *wfile = container_of(work, struct wal_file, zwork);
+    struct wal_fileset *wfset = wfile->wfset;
+
+    mutex_lock(&wfset->zlock);
+    if (wfile->zstate == WAL_ZERO_QUEUED) {
+        off_t off = wfile->zoff;
+        size_t len = wfile->zend - off;
+        merr_t err = 0;
+
+        wfile->zstate = WAL_ZERO_BUSY;
+        mutex_unlock(&wfset->zlock);
+
+        while (!err && len > 0) {
+            size_t cc = 0;
+
+            err = mpool_file_write(wfile->mpf, off, wfset->zeroes, len, &cc);
+            off += cc;
+            len -= cc;
+        }
+
+        /* The records do not depend on the zeroes. */
+        if (ev(err))
+            log_warnx("Cannot write zeroes to wal file %s", err, wfile->name);
+
+        mutex_lock(&wfset->zlock);
+    }
+
+    /* The file can be closed after this. */
+    wfile->zstate = WAL_ZERO_IDLE;
+    cv_broadcast(&wfset->zcv);
+    mutex_unlock(&wfset->zlock);
 }
 
 /* The space of a file is allocated in advance, but the first write to each block still has
  * to change the metadata of the file system.  A synchronous write waits for that, which can
  * take longer than the write itself.  Therefore, write zeroes ahead of the records in the
  * background.  A replay cannot tell the difference, because unwritten space reads as zeroes.
+ *
+ * The caller can be a thread of the application.  Asynchronous I/O would outlive the call,
+ * and its completion would interrupt unrelated system calls of that thread.
  */
 void
 wal_file_zero_ahead(struct wal_file *wfile)
 {
     struct wal_fileset *wfset = wfile->wfset;
     off_t off;
-    merr_t err;
 
-    if (!wfset->zeroes || wfile->ztag.pending > 0 || wfile->woff + WAL_ZERO_LOW <= wfile->zend)
+    if (!wfset->zerowq || !wfset->zeroes || wfile->woff + WAL_ZERO_LOW <= wfile->zend)
         return;
 
     off = wfile->zend > wfile->woff ? wfile->zend : PAGE_ALIGN(wfile->woff) + WAL_ZERO_LOW;
     if (off + WAL_ZERO_LEN > wfset->capacity)
         return;
 
-    wfile->zoff = off;
-    wfile->zend = off + WAL_ZERO_LEN;
-
-    /* An error also makes the next write of records fail. */
-    err = mpool_mbio_file_write(
-        wfset->mbio, wfile->mpf, off, wfset->zeroes, WAL_ZERO_LEN, &wfile->ztag);
-    ev(err);
+    mutex_lock(&wfset->zlock);
+    if (wfile->zstate == WAL_ZERO_IDLE) {
+        wfile->zoff = off;
+        wfile->zend = off + WAL_ZERO_LEN;
+        wfile->zstate = WAL_ZERO_QUEUED;
+        queue_work(wfset->zerowq, &wfile->zwork);
+    }
+    mutex_unlock(&wfset->zlock);
 }
 
-/* Zeroes must not overwrite records, and the file must stay open. */
-static merr_t
-wal_file_zero_wait(struct wal_file *wfile)
+/* Ensure that no zeroes are written at or before the given offset from now on. */
+static void
+wal_file_zero_exclude(struct wal_file *wfile, off_t end)
 {
-    return wfile->ztag.pending > 0 ? mpool_mbio_wait(wfile->wfset->mbio, &wfile->ztag) : 0;
+    struct wal_fileset *wfset = wfile->wfset;
+
+    if (end <= wfile->zoff)
+        return;
+
+    mutex_lock(&wfset->zlock);
+    if (wfile->zstate == WAL_ZERO_QUEUED) {
+        wfile->zstate = WAL_ZERO_CANCELED;
+        wfile->zend = 0;
+    }
+    while (wfile->zstate == WAL_ZERO_BUSY)
+        cv_wait(&wfset->zcv, &wfset->zlock, "walzero");
+    mutex_unlock(&wfset->zlock);
+}
+
+/* Ensure that the worker does not use the file anymore. */
+static void
+wal_file_zero_finish(struct wal_file *wfile)
+{
+    struct wal_fileset *wfset = wfile->wfset;
+
+    mutex_lock(&wfset->zlock);
+    if (wfile->zstate == WAL_ZERO_QUEUED)
+        wfile->zstate = WAL_ZERO_CANCELED;
+    while (wfile->zstate != WAL_ZERO_IDLE)
+        cv_wait(&wfset->zcv, &wfset->zlock, "walzero");
+    mutex_unlock(&wfset->zlock);
 }
 
 merr_t
@@ -325,6 +406,8 @@ wal_file_open(
     wfile->woff = 0;
     wfile->soff = 0;
     wfile->close = false;
+    wfile->zstate = WAL_ZERO_IDLE;
+    INIT_WORK(&wfile->zwork, wal_file_zero_worker);
     atomic_set(&wfile->ref, 1);
 
     INIT_LIST_HEAD(&wfile->link);
@@ -380,9 +463,7 @@ wal_file_complete(struct wal_fileset *wfset, struct wal_file *wfile)
     struct wal_file *cur = NULL, *next;
     merr_t err;
 
-    err = wal_file_zero_wait(wfile);
-    if (err)
-        return err;
+    wal_file_zero_finish(wfile);
 
     err = mpool_file_sync(wfile->mpf);
     if (err)
@@ -529,11 +610,7 @@ wal_file_write_prep(
 
     assert(PAGE_ALIGNED(abuf) && PAGE_ALIGNED(aoff) && PAGE_ALIGNED(alen));
 
-    if (aoff + alen > wfile->zoff) {
-        err = wal_file_zero_wait(wfile);
-        if (err)
-            return err;
-    }
+    wal_file_zero_exclude(wfile, aoff + alen);
 
     fio->mpf = wfile->mpf;
     fio->buf = abuf;

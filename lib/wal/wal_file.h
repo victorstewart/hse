@@ -11,7 +11,7 @@
 
 struct wal;
 struct wal_fileset;
-struct mpool_mbio;
+struct workqueue_struct;
 struct wal_file;
 struct wal_replay_gen_info;
 struct wal_replay_info;
@@ -40,11 +40,11 @@ wal_fileset_version_set(struct wal_fileset *wfset, uint32_t version);
 void
 wal_fileset_flags_set(struct wal_fileset *wfset, uint32_t flags);
 
-/* Allow for wal_file_zero_ahead().  The context must exist until all files are completed,
+/* Set the workqueue for wal_file_zero_ahead(), which is needed until all files are completed,
  * or it is destroyed.
  */
 void
-wal_fileset_mbio_set(struct wal_fileset *wfset, struct mpool_mbio *mbio);
+wal_fileset_zerowq_set(struct wal_fileset *wfset, struct workqueue_struct *wq);
 
 /* Prepare the file for small synchronous writes that will follow. */
 void

@@ -23,6 +23,9 @@
 #define WAL_WRITE_CHUNK (1ul << MB_SHIFT)
 #define WAL_MBIO_DEPTH  16
 
+/* Wait this many iterations for a record before going to sleep. */
+#define WAL_SPIN_MAX 10000
+
 /* clang-format off */
 
 struct wal_buffer {
@@ -53,6 +56,7 @@ struct wal_buffer {
 struct wal_bufset {
     struct workqueue_struct *wbs_flushwq; /* NULL if wbs_mbio is set */
     struct mpool_mbio       *wbs_mbio;
+    struct workqueue_struct *wbs_zerowq;
 
     uint32_t    wbs_buf_durbytes;
 
@@ -93,6 +97,7 @@ wal_buffer_range_next(struct wal_buffer *wb, uint64_t coff, struct wal_buffer_ra
     uint64_t foff, prev_foff, cgen, rgen, start_foff, buflen, flags;
     uint32_t rhlen, dur_bytes;
     size_t bufsz, bufasz;
+    uint32_t spins = 0;
     bool wrap;
 
     rhlen = wal_rechdr_len(WAL_VERSION);
@@ -128,7 +133,13 @@ wal_buffer_range_next(struct wal_buffer *wb, uint64_t coff, struct wal_buffer_ra
                 break;
             }
 
-            cpu_relax();
+            /* The writer may need this very CPU, all the more if this is a thread of the
+             * application with a higher priority.
+             */
+            if (HSE_LIKELY(++spins < WAL_SPIN_MAX))
+                cpu_relax();
+            else
+                usleep(20);
         }
 
         /* Set the BOR flag in the first record */
@@ -231,8 +242,7 @@ wal_buffer_flush_worker(struct work_struct *work)
         if (err)
             goto exit;
 
-        err = wal_io_enqueue(
-            wb->wb_io, range.buf, range.len, range.gen, &range.info, range.wrap);
+        err = wal_io_enqueue(wb->wb_io, range.buf, range.len, range.gen, &range.info, range.wrap);
         if (err)
             goto exit;
 
@@ -258,10 +268,7 @@ exit:
 
 /* Start to write all but the last chunk, and return the last one in 'fio'. */
 static merr_t
-wal_bufset_write_start(
-    struct mpool_mbio *mbio,
-    struct wal_file_io *fio,
-    struct mpool_mbio_tag *tag)
+wal_bufset_write_start(struct mpool_mbio *mbio, struct wal_file_io *fio, struct mpool_mbio_tag *tag)
 {
     while (fio->len > WAL_WRITE_CHUNK) {
         merr_t err;
@@ -287,6 +294,8 @@ wal_bufset_flush_sync(struct wal_bufset *wbs)
     bool done;
 
     INVARIANT(mbio);
+
+    /* No I/O may be in progress on return, see wal_file_zero_ahead(). */
 
     if ((err = atomic_read(&wbs->wbs_err)))
         return err;
@@ -462,9 +471,14 @@ wal_bufset_open(
      * the work.
      */
     wbs->wbs_mbio = mpool_mbio_create(mp, WAL_MBIO_DEPTH);
-    wal_fileset_mbio_set(wfset, wbs->wbs_mbio);
-    if (wbs->wbs_mbio)
+    if (wbs->wbs_mbio) {
+        wbs->wbs_zerowq = alloc_workqueue("hse_wal_zero", 0, 1, 1);
+        if (!wbs->wbs_zerowq)
+            goto errout;
+
+        wal_fileset_zerowq_set(wfset, wbs->wbs_zerowq);
         goto create_io;
+    }
 
     /*
      * Setting both the "min" and "max" in flushwq to 'threads' enables WAL to recover from
@@ -522,7 +536,7 @@ wal_bufset_close(struct wal_bufset *wbs)
     if (!wbs)
         return;
 
-    destroy_workqueue(wbs->wbs_flushwq);
+    destroy_workqueue(wbs->wbs_mbio ? wbs->wbs_zerowq : wbs->wbs_flushwq);
 
     for (int i = 0; i < wbs->wbs_bufc; ++i) {
         struct wal_buffer *wb = wbs->wbs_bufv + i;
