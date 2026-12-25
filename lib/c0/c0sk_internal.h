@@ -64,6 +64,7 @@ struct c0sk {
  * @c0sk_ingest_gen:      ingest generation count
  * @c0sk_ingest_ldrcnt:   used to elect ingest leader
  * @c0sk_sync_sema:       used to serialize kvs_close() calls c0sk_queue_ingest(0
+ * @c0sk_lost:            error of the first ingest that failed
  * @c0sk_ingest_width:    ingest width hint/suggestion to use for next kvms
  * @c0sk_kvdb_alias:      kvdb alias
  * @c0sk_stash:           storage for caching a recently freed c0kvms
@@ -110,7 +111,8 @@ struct c0sk_impl {
     atomic_int   c0sk_ingest_ldrcnt;
     sem_t        c0sk_sync_sema;
 
-    atomic_uint     c0sk_ingest_width HSE_L1D_ALIGNED;
+    atomic_long     c0sk_lost HSE_L1D_ALIGNED;
+    atomic_uint     c0sk_ingest_width;
     int             c0sk_boost;
     char           *c0sk_kvdb_alias;
     void * _Atomic  c0sk_stash;
@@ -129,6 +131,18 @@ HSE_ALWAYS_INLINE static bool
 c0sk_allows_ingest(struct c0sk_impl *self)
 {
     return self->c0sk_allow_writes || atomic_read(&self->c0sk_replaying) > 0;
+}
+
+/* The data of an ingest that fails is gone from c0, but did not get to cn.  Until the KVDB is
+ * opened again, a lookup or a cursor would miss that data, or return older values.  Hence, each one
+ * must ask for this error, after it went through the list of c0_kvmultisets.
+ */
+HSE_ALWAYS_INLINE static merr_t
+c0sk_lost_check(struct c0sk_impl *self)
+{
+    atomic_thread_fence(memory_order_acquire);
+
+    return atomic_read(&self->c0sk_lost);
 }
 
 /**

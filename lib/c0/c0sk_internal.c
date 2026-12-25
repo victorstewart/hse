@@ -803,7 +803,13 @@ exit_err:
         ingest->t9 = get_time_ns();
 
     if (err) {
+        long none = 0;
+
         log_errx("c0 ingest failed on kvms %p %lu", err, kvms, kvms_gen);
+
+        /* Whoever does not find the kvms after its release must see this. */
+        atomic_compare_exchange_strong(&c0sk->c0sk_lost, &none, err);
+        atomic_thread_fence(memory_order_release);
     } else {
         const uint new = (get_time_ns() - ingest->c0iw_tenqueued) / 1000000;
         uint old;

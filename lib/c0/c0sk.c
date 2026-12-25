@@ -347,6 +347,8 @@ c0sk_get(
     }
     rcu_read_unlock();
 
+    err = err ?: c0sk_lost_check(self);
+
     if (pfx_seq > val_seq) {
         *res = FOUND_PTMB;
         vbuf->b_len = 0;
@@ -417,7 +419,7 @@ c0sk_pfx_probe(
     }
     rcu_read_unlock();
 
-    return err;
+    return err ?: c0sk_lost_check(self);
 }
 
 merr_t
@@ -1002,6 +1004,12 @@ c0sk_cursor_create(
         return err;
     }
 
+    err = c0sk_lost_check(c0sk_h2r(handle));
+    if (ev(err)) {
+        c0sk_cursor_destroy(cur);
+        return err;
+    }
+
     *c0cur = cur;
     return cur->c0cur_merr;
 }
@@ -1371,6 +1379,8 @@ c0sk_cursor_update(struct c0_cursor *cur, uint64_t seqno, uint32_t *flags_out)
             goto out;
         }
     }
+
+    cur->c0cur_merr = c0sk_lost_check(c0sk);
 
 out:
     if (kvmsv != kvmsv_mem)
