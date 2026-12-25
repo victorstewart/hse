@@ -15,6 +15,7 @@
 struct mpool;      /* opaque mpool handle */
 struct mpool_mdc;  /* opaque MDC (metadata container) handle */
 struct mpool_file; /* opaque mpool file handle */
+struct mpool_mbio; /* opaque asynchronous mblock I/O context */
 struct iovec;
 
 /* MTF_MOCK_DECL(mpool) */
@@ -405,6 +406,124 @@ mpool_mblock_props_get(struct mpool *mp, uint64_t mbid, struct mblock_props *pro
 /* MTF_MOCK */
 merr_t
 mpool_mblock_write(struct mpool *mp, uint64_t mbid, const struct iovec *iov, int iovc);
+
+/**
+ * struct mpool_mbio_tag - state of a group of asynchronous mblock I/O requests
+ *
+ * The caller owns the tag and initializes it with zeroes.  It may use one tag
+ * for any number of requests, and it decides which of them to group.
+ *
+ * @pending: number of requests that are in progress
+ * @err:     first error of a completed request
+ */
+struct mpool_mbio_tag {
+    uint32_t pending;
+    merr_t err;
+};
+
+/**
+ * mpool_mbio_create() - create a context for asynchronous mblock I/O
+ *
+ * Only one thread at a time may use a context.
+ *
+ * @mp:    mpool
+ * @depth: maximum number of requests in progress
+ *
+ * Return: NULL if asynchronous I/O is disabled or unavailable, in which case the
+ * caller uses mpool_mblock_write() and mpool_mblock_read()
+ */
+/* MTF_MOCK */
+struct mpool_mbio *
+mpool_mbio_create(struct mpool *mp, uint32_t depth);
+
+/**
+ * mpool_mbio_destroy() - wait for all requests of a context, and free it
+ *
+ * @mbio: context, may be NULL
+ */
+/* MTF_MOCK */
+void
+mpool_mbio_destroy(struct mpool_mbio *mbio);
+
+/**
+ * mpool_mbio_write() - start to write data to an mblock
+ *
+ * The write goes after all writes to the mblock that were started earlier.  It
+ * waits if the maximum number of requests is in progress.  The buffers must stay
+ * unchanged until mpool_mbio_wait() returns for @tag, whereas the iovec itself
+ * may be reused at once.
+ *
+ * The caller must wait for all writes to an mblock before it commits, reads or
+ * deletes the mblock.  After an error the mblock can only be deleted, and the
+ * context accepts no further requests.
+ *
+ * @mbio: context
+ * @mbid: mblock object ID
+ * @iov:  iovec containing data to be written
+ * @iovc: iovec count, at most IOV_MAX
+ * @tag:  group of requests to add the write to
+ *
+ * Return: %0 on success, <%0 if this or an earlier request failed
+ */
+/* MTF_MOCK */
+merr_t
+mpool_mbio_write(
+    struct mpool_mbio *mbio,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    struct mpool_mbio_tag *tag);
+
+/**
+ * mpool_mbio_read() - start to read data from an mblock
+ *
+ * See mpool_mbio_write() and mpool_mblock_read().
+ */
+/* MTF_MOCK */
+merr_t
+mpool_mbio_read(
+    struct mpool_mbio *mbio,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    off_t off,
+    struct mpool_mbio_tag *tag);
+
+/**
+ * mpool_mbio_file_write() - start to write data to an mpool file
+ *
+ * See mpool_mbio_write() and mpool_file_write().
+ */
+/* MTF_MOCK */
+merr_t
+mpool_mbio_file_write(
+    struct mpool_mbio *mbio,
+    struct mpool_file *file,
+    off_t off,
+    const char *buf,
+    size_t len,
+    struct mpool_mbio_tag *tag);
+
+/**
+ * mpool_mbio_wait() - wait until no request of a group is in progress
+ *
+ * @mbio: context
+ * @tag:  group of requests, whose error is reset
+ *
+ * Return: %0 on success, <%0 if a request of the group failed
+ */
+/* MTF_MOCK */
+merr_t
+mpool_mbio_wait(struct mpool_mbio *mbio, struct mpool_mbio_tag *tag);
+
+/**
+ * mpool_mbio_poll() - account for completed requests without waiting
+ *
+ * @mbio: context
+ */
+/* MTF_MOCK */
+void
+mpool_mbio_poll(struct mpool_mbio *mbio);
 
 /**
  * mpool_mblock_read() - read data from an mblock

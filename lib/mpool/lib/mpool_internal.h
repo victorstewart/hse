@@ -10,7 +10,16 @@
 #include <hse/mpool/mpool_structs.h>
 
 struct media_class;
+struct mpool_file;
 struct mpool;
+
+/**
+ * mpool_file_async_fd() - return the file descriptor to use for asynchronous I/O
+ *
+ * Return: -1 if the file is not accessed through system calls
+ */
+int
+mpool_file_async_fd(const struct mpool_file *file);
 
 /**
  * mpool_mclass_handle - return media class handle
@@ -29,5 +38,19 @@ mpool_mclass_handle(struct mpool *mp, enum hse_mclass mclass);
  */
 merr_t
 mpool_mclass_dirfd(struct mpool *mp, enum hse_mclass mclass, int *dirfd);
+
+/**
+ * mpool_mbio_enabled - check whether asynchronous mblock I/O is available
+ *
+ * @mp: mpool handle
+ */
+bool
+mpool_mbio_enabled(const struct mpool *mp);
+
+/**
+ * mbio_supported - check whether the kernel lets this process use io_uring
+ */
+bool
+mbio_supported(void);
 
 #endif /* MPOOL_INTERNAL_H */

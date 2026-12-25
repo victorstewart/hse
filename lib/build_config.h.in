@@ -27,6 +27,7 @@
 #mesondefine SUPPORTS_ATTR_WARN_UNUSED_RESULT
 #mesondefine SUPPORTS_ATTR_WEAK
 
+#mesondefine HAVE_IO_URING
 #mesondefine HAVE_PMEM
 
 #mesondefine WITH_COVERAGE

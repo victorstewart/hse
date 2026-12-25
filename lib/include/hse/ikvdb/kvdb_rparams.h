@@ -102,6 +102,7 @@ struct kvdb_rparams {
     enum kvdb_open_mode mode;
 
     bool dio_enable[HSE_MCLASS_COUNT];
+    bool io_uring_enable;
     struct mclass_policy mclass_policies[HSE_MPOLICY_COUNT];
 };
 

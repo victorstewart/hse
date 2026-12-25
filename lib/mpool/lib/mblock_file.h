@@ -269,6 +269,70 @@ merr_t
 mblock_write(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, int iovc);
 
 /**
+ * struct mblock_io - the target of an asynchronous mblock read or write
+ *
+ * @mbfp: mblock file handle
+ * @fd:   data file
+ * @off:  offset in the data file
+ * @len:  total length of the iovec
+ */
+struct mblock_io {
+    struct mblock_file *mbfp;
+    int fd;
+    off_t off;
+    size_t len;
+};
+
+/**
+ * mblock_read_prep() - check an mblock read and resolve its target
+ *
+ * @mbfp: mblock file handle
+ * @mbid: mblock id
+ * @iov:  iovec ptr
+ * @iovc: iov count
+ * @off:  offset
+ * @io:   target of the read (output)
+ */
+merr_t
+mblock_read_prep(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    off_t off,
+    struct mblock_io *io);
+
+/**
+ * mblock_write_prep() - check an mblock write and reserve its place in the mblock
+ *
+ * The next write to the mblock goes after this one.  The caller must delete the
+ * mblock if the write fails, and must call mblock_file_written() if it succeeds.
+ *
+ * @mbfp: mblock file handle
+ * @mbid: mblock id
+ * @iov:  iovec ptr
+ * @iovc: iov count
+ * @io:   target of the write (output)
+ */
+merr_t
+mblock_write_prep(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    struct mblock_io *io);
+
+/**
+ * mblock_file_written() - note that a write to the data file has completed
+ *
+ * The next mblock_file_commit() makes the data durable.
+ *
+ * @mbfp: mblock file handle
+ */
+void
+mblock_file_written(struct mblock_file *mbfp);
+
+/**
  * mblock_file_find() - test mblock's existence and return props
  *
  * @mbfp:  mblock file handle

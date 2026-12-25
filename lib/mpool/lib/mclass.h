@@ -36,12 +36,14 @@ enum mclass_id {
  * @fmaxsz:   max file size
  * @mblocksz: mblock size
  * @filecnt:  number of files in an mclass fileset
+ * @lazysync: sync the mblock data when committing an mblock, not in every write
  * @path:     storage path
  */
 struct mclass_params {
     size_t fmaxsz;
     size_t mblocksz;
     uint8_t filecnt;
+    bool lazysync;
     char path[PATH_MAX];
 };
 
@@ -135,6 +137,14 @@ mclass_ra_pages(const struct media_class *mc);
  */
 bool
 mclass_supports_directio(const struct media_class *mc);
+
+/**
+ * mclass_lazysync() - check whether mblock data is synced at mblock commit
+ *
+ * @mc: mclass handle
+ */
+bool
+mclass_lazysync(const struct media_class *mc);
 
 /**
  * mclass_to_mcid() - convert mclass to mclass ID

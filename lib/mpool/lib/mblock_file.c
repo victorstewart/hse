@@ -78,6 +78,11 @@ struct mblock_mmap {
  * @mmapc:     number of mapped chunks
  * @mmapv:     vector of mapped chunks
  *
+ * @lazysync:  sync the data in mblock_file_commit(), instead of in every write
+ * @unsynced:  data was written since the last sync started (lazysync only)
+ * @sync_lock: serializes the syncs, and protects sync_err
+ * @sync_err:  a sync failed, hence no later commit can vouch for the data
+ *
  * @wlen:      total write length for this file
  * @mbcnt:     count of allocated mblocks
  */
@@ -106,6 +111,11 @@ struct mblock_file {
     struct mutex        mmap_lock HSE_L1D_ALIGNED;
     int                 mmapc;
     struct mblock_mmap *mmapv;
+
+    struct mutex sync_lock HSE_L1D_ALIGNED;
+    merr_t       sync_err;
+    atomic_int   unsynced;
+    bool         lazysync;
 
     atomic_long wlen HSE_L1D_ALIGNED;
     atomic_int  mbcnt;
@@ -689,6 +699,8 @@ mblock_file_open(
     mbfp->dataio = io_sync_ops;
     mbfp->metaio = *params->metaio;
 
+    mbfp->lazysync = mclass_lazysync(mc);
+
     mbfp->fszmax = fszmax;
     err = mblock_rgnmap_init(mbfp, params->rmcache);
     if (err) {
@@ -712,7 +724,7 @@ mblock_file_open(
     if (err)
         goto err_exit;
 
-    fd = openat(dirfd, name, flags | O_SYNC, S_IRUSR | S_IWUSR);
+    fd = openat(dirfd, name, flags | (mbfp->lazysync ? 0 : O_SYNC), S_IRUSR | S_IWUSR);
     if (fd < 0) {
         err = merr(errno);
         goto err_exit;
@@ -730,6 +742,7 @@ mblock_file_open(
 
     mutex_init(&mbfp->uniq_lock);
     mutex_init(&mbfp->meta_lock);
+    mutex_init(&mbfp->sync_lock);
 
     mutex_init(&mbfp->mmap_lock);
     mbfp->mmapc = mmapc;
@@ -981,6 +994,37 @@ mblock_file_find(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, struct mb
     return err2 ?: err;
 }
 
+void
+mblock_file_written(struct mblock_file *mbfp)
+{
+    if (mbfp->lazysync)
+        atomic_set_rel(&mbfp->unsynced, 1);
+}
+
+/* Make all writes durable that completed before this call.
+ *
+ * A caller that finds nothing to sync must still take the lock, because its
+ * data may be a part of a sync that is in progress.
+ */
+static merr_t
+mblock_file_sync(struct mblock_file *mbfp)
+{
+    merr_t err;
+
+    if (!mbfp->lazysync)
+        return 0;
+
+    mutex_lock(&mbfp->sync_lock);
+    if (!mbfp->sync_err && atomic_cas(&mbfp->unsynced, 1, 0)) {
+        if (fdatasync(mbfp->fd) == -1)
+            mbfp->sync_err = merr(errno);
+    }
+    err = mbfp->sync_err;
+    mutex_unlock(&mbfp->sync_lock);
+
+    return err;
+}
+
 merr_t
 mblock_file_commit(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc)
 {
@@ -997,7 +1041,9 @@ mblock_file_commit(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc)
         return err;
 
     hse_wmesg_tls = "mbcommit";
-    err = mblock_file_meta_log(mbfp, mbidv, mbidc, delete);
+    err = mblock_file_sync(mbfp);
+    if (!err)
+        err = mblock_file_meta_log(mbfp, mbidv, mbidc, delete);
     hse_wmesg_tls = "-";
 
     return err;
@@ -1126,7 +1172,13 @@ iov_len_get(const struct iovec *iov, int iovc, size_t *tlen)
 }
 
 merr_t
-mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, int iovc, off_t off)
+mblock_read_prep(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    off_t off,
+    struct mblock_io *io)
 {
     uint32_t block;
     off_t roff, eoff;
@@ -1134,9 +1186,6 @@ mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, in
     merr_t err;
 
     INVARIANT(mbfp && iov);
-
-    if (iovc == 0)
-        return 0;
 
     if (!PAGE_ALIGNED(off))
         return merr(EINVAL);
@@ -1164,15 +1213,41 @@ mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, in
         return merr(EINVAL);
     }
 
+    io->mbfp = mbfp;
+    io->fd = mbfp->fd;
+    io->off = roff;
+    io->len = len;
+
+    return 0;
+}
+
+merr_t
+mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, int iovc, off_t off)
+{
+    struct mblock_io io;
+    merr_t err;
+
+    if (iovc == 0)
+        return 0;
+
+    err = mblock_read_prep(mbfp, mbid, iov, iovc, off, &io);
+    if (err)
+        return err;
+
     hse_wmesg_tls = "mbread";
-    err = mbfp->dataio.read(mbfp->fd, roff, iov, iovc, 0, NULL);
+    err = mbfp->dataio.read(io.fd, io.off, iov, iovc, 0, NULL);
     hse_wmesg_tls = "-";
 
     return err;
 }
 
-merr_t
-mblock_write(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, int iovc)
+static merr_t
+mblock_write_check(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    struct mblock_io *io)
 {
     uint32_t block;
     size_t len = 0, mblocksz;
@@ -1180,9 +1255,6 @@ mblock_write(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, i
     merr_t err;
 
     INVARIANT(mbfp && iov);
-
-    if (iovc == 0)
-        return 0;
 
     block = block_id(mbid);
     err = mblock_rgn_find(&mbfp->rgnmap, block + 1);
@@ -1208,13 +1280,55 @@ mblock_write(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, i
         return merr(EINVAL);
     }
 
+    io->mbfp = mbfp;
+    io->fd = mbfp->fd;
+    io->off = woff;
+    io->len = len;
+
+    return 0;
+}
+
+merr_t
+mblock_write_prep(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    struct mblock_io *io)
+{
+    merr_t err;
+
+    err = mblock_write_check(mbfp, mbid, iov, iovc, io);
+    if (err)
+        return err;
+
+    mblock_wlen_add(mbfp, mbid, io->len);
+    atomic_add(&mbfp->wlen, io->len);
+
+    return 0;
+}
+
+merr_t
+mblock_write(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, int iovc)
+{
+    struct mblock_io io;
+    merr_t err;
+
+    if (iovc == 0)
+        return 0;
+
+    err = mblock_write_check(mbfp, mbid, iov, iovc, &io);
+    if (err)
+        return err;
+
     hse_wmesg_tls = "mbwrite";
-    err = mbfp->dataio.write(mbfp->fd, woff, iov, iovc, 0, NULL);
+    err = mbfp->dataio.write(io.fd, io.off, iov, iovc, 0, NULL);
     hse_wmesg_tls = "-";
 
     if (!err) {
-        mblock_wlen_add(mbfp, mbid, len);
-        atomic_add(&mbfp->wlen, len);
+        mblock_file_written(mbfp);
+        mblock_wlen_add(mbfp, mbid, io.len);
+        atomic_add(&mbfp->wlen, io.len);
     }
 
     return err;

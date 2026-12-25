@@ -20,6 +20,7 @@
 
 struct mblock_file;
 struct mblock_fset;
+struct mblock_io;
 
 /**
  * struct mblock_metahdr - mblock meta header
@@ -130,6 +131,29 @@ mblock_fset_read(
     const struct iovec *iov,
     int iovc,
     off_t off);
+
+/**
+ * mblock_fset_write_prep() - see mblock_write_prep()
+ */
+merr_t
+mblock_fset_write_prep(
+    struct mblock_fset *mbfsp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    struct mblock_io *io);
+
+/**
+ * mblock_fset_read_prep() - see mblock_read_prep()
+ */
+merr_t
+mblock_fset_read_prep(
+    struct mblock_fset *mbfsp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    off_t off,
+    struct mblock_io *io);
 
 /**
  * mblock_fset_find() - find an mblock and return props

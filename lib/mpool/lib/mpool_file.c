@@ -205,6 +205,12 @@ mpool_file_write(
     return 0;
 }
 
+int
+mpool_file_async_fd(const struct mpool_file *file)
+{
+    return file->io.write == io_sync_ops.write ? file->fd : -1;
+}
+
 merr_t
 mpool_file_sync(struct mpool_file *file)
 {

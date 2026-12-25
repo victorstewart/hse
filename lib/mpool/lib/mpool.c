@@ -40,6 +40,7 @@
  */
 struct mpool {
     struct media_class *mc[HSE_MCLASS_COUNT];
+    bool mbio_enabled;
     const char home[]; /* flexible array */
 };
 
@@ -355,6 +356,7 @@ mpool_open(
         return merr(ENOMEM);
 
     strcpy((char *)mp->home, home);
+    mp->mbio_enabled = rparams->io_uring && mbio_supported();
 
     for (i = HSE_MCLASS_BASE; i < HSE_MCLASS_COUNT; i++) {
         struct mclass_params mcp = { 0 };
@@ -382,6 +384,8 @@ mpool_open(
         err = mclass_path_check(i, mcp.path, (oflags & O_ACCMODE) == O_RDONLY);
         if (err)
             goto errout;
+
+        mcp.lazysync = mp->mbio_enabled && i != HSE_MCLASS_PMEM;
 
         err = mpool_mclass_open(mp, i, &mcp, oflags, &mp->mc[i]);
         if (err)
@@ -544,6 +548,12 @@ mpool_mclass_handle(struct mpool *mp, enum hse_mclass mclass)
         return NULL;
 
     return mp->mc[mclass];
+}
+
+bool
+mpool_mbio_enabled(const struct mpool *mp)
+{
+    return mp->mbio_enabled;
 }
 
 merr_t

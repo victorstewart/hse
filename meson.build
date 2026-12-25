@@ -231,6 +231,7 @@ cjson_utils_dep = dependency(
         'tests=false',
     ]
 )
+liburing_dep = dependency('liburing', version: '>=2.2', required: get_option('io-uring'))
 libpmem_dep = dependency('libpmem', version: '>=1.4.0', required: get_option('pmem'))
 m_dep = cc.find_library('m')
 libevent_can_fallback = get_option('wrap_mode') == 'forcefallback' or get_option('wrap_mode') != 'nofallback'

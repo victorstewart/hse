@@ -962,6 +962,7 @@ ikvdb_diag_open(const char *kvdb_home, struct kvdb_rparams *params, struct ikvdb
 
     for (int i = HSE_MCLASS_BASE; i < HSE_MCLASS_COUNT; i++)
         mparams.mclass[i].dio_disable = !params->dio_enable[i];
+    mparams.io_uring = params->io_uring_enable;
 
     err = mpool_open(kvdb_home, &mparams, O_RDONLY, &self->ikdb_mp);
     if (ev(err))
@@ -1315,6 +1316,7 @@ ikvdb_open(const char *kvdb_home, struct kvdb_rparams *params, struct ikvdb **ha
 
     for (i = HSE_MCLASS_BASE; i < HSE_MCLASS_COUNT; i++)
         mparams.mclass[i].dio_disable = !params->dio_enable[i];
+    mparams.io_uring = params->io_uring_enable;
 
     err = mpool_open(kvdb_home, &mparams, allow_media_writes ? O_RDWR : O_RDONLY, &self->ikdb_mp);
     if (ev(err))

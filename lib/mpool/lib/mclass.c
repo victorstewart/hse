@@ -45,6 +45,7 @@ struct media_class {
     enum mclass_id mcid;
     bool gclose;
     bool directio;
+    bool lazysync;
     uint16_t ra_pages;
     char *dpath;
     char *upath;
@@ -141,6 +142,8 @@ mclass_open(
         err = merr(ENOMEM);
         goto err_exit1;
     }
+
+    mc->lazysync = params->lazysync;
 
     err = mblock_fset_open(mc, params->filecnt, params->fmaxsz, flags, &mc->mbfsp);
     if (err) {
@@ -386,6 +389,12 @@ bool
 mclass_supports_directio(const struct media_class *mc)
 {
     return mc ? mc->directio : true;
+}
+
+bool
+mclass_lazysync(const struct media_class *mc)
+{
+    return mc->lazysync;
 }
 
 size_t

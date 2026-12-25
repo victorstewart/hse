@@ -667,6 +667,13 @@ mpm_mdc_get_written(struct mpool_mdc *mdc, char **data, int *len)
  * Install/Remove mpool mock
  */
 
+/* Make the callers use the mocked synchronous mblock I/O. */
+static struct mpool_mbio *
+_mpool_mbio_create(struct mpool *mp, uint32_t depth)
+{
+    return NULL;
+}
+
 void
 mock_mpool_set(void)
 {
@@ -687,6 +694,8 @@ mock_mpool_set(void)
     MOCK_SET(mpool, _mpool_mdc_open);
     MOCK_SET(mpool, _mpool_mdc_read);
     MOCK_SET(mpool, _mpool_mdc_rewind);
+
+    MOCK_SET(mpool, _mpool_mbio_create);
 
     MOCK_SET(mpool, _mpool_props_get);
 

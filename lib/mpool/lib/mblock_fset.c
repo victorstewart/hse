@@ -754,6 +754,35 @@ mblock_fset_read(
 }
 
 merr_t
+mblock_fset_write_prep(
+    struct mblock_fset *mbfsp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    struct mblock_io *io)
+{
+    if (!mbfsp || file_id(mbid) > mbfsp->mhdr.fcnt)
+        return merr(EINVAL);
+
+    return mblock_write_prep(mbfsp->filev[file_index(mbid)], mbid, iov, iovc, io);
+}
+
+merr_t
+mblock_fset_read_prep(
+    struct mblock_fset *mbfsp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    off_t off,
+    struct mblock_io *io)
+{
+    if (!mbfsp || file_id(mbid) > mbfsp->mhdr.fcnt)
+        return merr(EINVAL);
+
+    return mblock_read_prep(mbfsp->filev[file_index(mbid)], mbid, iov, iovc, off, io);
+}
+
+merr_t
 mblock_fset_map_getbase(struct mblock_fset *mbfsp, uint64_t mbid, char **addr_out, uint32_t *wlen)
 {
     struct mblock_file *mbfp;
@@ -873,6 +902,7 @@ mblock_fset_clone(
     if (err)
         goto errout;
 
+    mblock_file_written(tgt_mbfp);
     mblock_wlen_set(tgt_mbfp, tgt_mbid, off + len, false, off > 0);
 
     *mbid_out = tgt_mbid;

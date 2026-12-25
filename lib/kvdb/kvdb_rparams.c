@@ -1580,6 +1580,21 @@ static const struct param_spec pspecs[] = {
             .as_uscalar = true,
         },
     },
+    {
+        .ps_name = "storage.io_uring.enabled",
+        .ps_description = "Use io_uring for media I/O if the kernel supports it",
+        .ps_flags = PARAM_EXPERIMENTAL,
+        .ps_type = PARAM_TYPE_BOOL,
+        .ps_offset = offsetof(struct kvdb_rparams, io_uring_enable),
+        .ps_size = PARAM_SZ(struct kvdb_rparams, io_uring_enable),
+        .ps_convert = param_default_converter,
+        .ps_validate = param_default_validator,
+        .ps_stringify = param_default_stringify,
+        .ps_jsonify = param_default_jsonify,
+        .ps_default_value = {
+            .as_uscalar = false,
+        },
+    },
 };
 
 const struct param_spec *

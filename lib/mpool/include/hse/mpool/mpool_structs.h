@@ -54,12 +54,14 @@ struct mpool_cparams {
  * struct mpool_rparams - mpool run params
  *
  * @path:      storage path
+ * @io_uring:  use io_uring for mblock I/O if the kernel supports it
  */
 struct mpool_rparams {
     struct {
         bool dio_disable;
         char path[PATH_MAX];
     } mclass[HSE_MCLASS_COUNT];
+    bool io_uring;
 };
 
 /**
