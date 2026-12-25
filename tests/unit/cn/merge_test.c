@@ -73,6 +73,11 @@ static struct test_params {
     bool drop_tombs;
     int fanout;
 
+    /* Which iterator fails at which of its keys, for the test of errors */
+    int fail_src;
+    int fail_key;
+    bool failed;
+
     /* Initialized with each mode (spill, kcompact, etc) */
     int pfx_len;
     int next_output_key;
@@ -773,10 +778,18 @@ _kvset_cursor_next(struct element_source *es, void **element)
     struct kv_iterator *kvi = kvset_cursor_es_h2r(es);
     struct cn_kv_item *kv = &kvi->kvi_kv;
 
+    struct kv_spill_test_kvi *iter = container_of(kvi, typeof(*iter), kvi);
+
     *element = 0;
 
-    _kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
-    if (kvi->kvi_eof)
+    if (iter->src == tp.fail_src && iter->cursor == tp.fail_key) {
+        tp.failed = true;
+        kvi->kvi_err = merr(EIO);
+        return false;
+    }
+
+    kvi->kvi_err = _kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
+    if (kvi->kvi_err || kvi->kvi_eof)
         return false;
 
     kv->src = es;
@@ -885,6 +898,7 @@ run_testcase(struct mtf_test_info *lcl_ti, int mode, const char *info)
     struct mpool *ds = (struct mpool *)lcl_ti;
     struct cn_tree_node *output_nodev[tp.fanout];
     struct kvs_rparams rp = kvs_rparams_defaults();
+    const int expect = tp.fail_src >= 0 ? EIO : 0;
 
     if (tp.verbose >= VERBOSE_PER_FILE2)
         printf("Mode: %s\n", info);
@@ -896,6 +910,7 @@ run_testcase(struct mtf_test_info *lcl_ti, int mode, const char *info)
     atomic_set(&cancel, 0);
 
     tp.next_output_key = 0;
+    tp.next_output_val = 0;
     tp.last_pt_key = -1;
 
     /* Create source kvset iterators (one for each input kvset) */
@@ -947,10 +962,10 @@ run_testcase(struct mtf_test_info *lcl_ti, int mode, const char *info)
         w.cw_action = CN_ACTION_SPILL;
         w.cw_cp = &cp;
 
+        sctx = NULL;
         err = cn_spill_create(&w, &sctx);
-        ASSERT_EQ(0, err);
 
-        while (1) {
+        while (!err) {
             struct route_node *rtn;
 
             rtn = route_map_lookupGT(tree->ct_route_map, ekey, eklen);
@@ -960,8 +975,8 @@ run_testcase(struct mtf_test_info *lcl_ti, int mode, const char *info)
             route_node_keycpy(rtn, ekey, sizeof(ekey), &eklen);
 
             err = cn_subspill(&subspill, sctx, 0, 0, ekey, eklen);
-            ASSERT_EQ(0, err);
         }
+        ASSERT_EQ(expect, merr_errno(err));
 
         cn_spill_destroy(sctx);
         cn_tree_destroy(tree);
@@ -999,7 +1014,7 @@ run_testcase(struct mtf_test_info *lcl_ti, int mode, const char *info)
 
         vgmap2 = vgmap;
         err = cn_kcompact(&w);
-        ASSERT_EQ(err, 0);
+        ASSERT_EQ(expect, merr_errno(err));
 
         mapi_safe_free(vbmap.vbm_blkv);
         mapi_safe_free(blkv);
@@ -1009,7 +1024,8 @@ run_testcase(struct mtf_test_info *lcl_ti, int mode, const char *info)
     }
 
     /* Check results */
-    ASSERT_EQ(tp.next_output_key, tp.out_kvset_nkeys);
+    if (!expect)
+        ASSERT_EQ(tp.next_output_key, tp.out_kvset_nkeys);
 
     /* Cleanup */
     for (i = 0; i < iterc; i++)
@@ -1055,6 +1071,47 @@ run_all_tcases(struct mtf_test_info *lcl_ti)
     }
 }
 
+/* Let each iterator fail at its keys (not at all of them if it has many), and where it would find its
+ * end.  What was read until then must not be mistaken for everything.
+ */
+static void
+run_all_errors(struct mtf_test_info *lcl_ti)
+{
+    for (int i = 0; i < tp.test_filec; i++) {
+        tp.test_number = i;
+        setup_tcase(lcl_ti);
+        tp.pfx_len = tp.pfx_len >= 0 ? tp.pfx_len : 0;
+
+        for (tp.fail_src = 0; tp.fail_src < tp.inp_kvset_nodec; tp.fail_src++) {
+            tp.failed = true;
+            for (tp.fail_key = 0; tp.failed; tp.fail_key += tp.fail_key < 8 ? 1 : tp.fail_key) {
+                struct key_obj kobj;
+                void *vdata;
+                uint vlen;
+
+                /* Is there such a key? */
+                tp.failed = tp.fail_key == 0 ||
+                    !kvset_get_nth(
+                                cJSON_GetArrayItem(tp.inp_kvset_nodev, tp.fail_src),
+                                tp.fail_key - 1, &kobj.ko_sfx, &kobj.ko_sfx_len, &vdata, &vlen);
+                if (!tp.failed)
+                    break;
+
+                tp.failed = false;
+                run_testcase(lcl_ti, MODE_SPILL, "spill with an error");
+                ASSERT_TRUE(tp.failed);
+
+                tp.failed = false;
+                run_testcase(lcl_ti, MODE_KCOMPACT, "kcompact with an error");
+                ASSERT_TRUE(tp.failed);
+            }
+        }
+        tp.fail_src = -1;
+
+        teardown_tcase(lcl_ti);
+    }
+}
+
 #define HELP                                                        \
     "Usage: merge_test <path> [ options ]\n"                        \
     "\n"                                                            \
@@ -1088,6 +1145,7 @@ test_collection_setup(struct mtf_test_info *info)
     int i;
 
     tp.verbose = VERBOSE_PER_FILE1;
+    tp.fail_src = -1;
 
     for (i = idx; i < argc; i++) {
         if (!strcmp(argv[i], "-H"))
@@ -1167,6 +1225,11 @@ MTF_BEGIN_UTEST_COLLECTION_PREPOST(spill_test_col, test_collection_setup, test_c
 MTF_DEFINE_UTEST_PRE(spill_test_col, spill_test, test_prehook)
 {
     run_all_tcases(lcl_ti);
+}
+
+MTF_DEFINE_UTEST_PRE(spill_test_col, read_errors, test_prehook)
+{
+    run_all_errors(lcl_ti);
 }
 
 MTF_END_UTEST_COLLECTION(spill_test_col)

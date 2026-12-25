@@ -97,6 +97,8 @@ kcompact(struct cn_compaction_work *w, struct kvset_builder *bldr)
     }
 
     err = bin_heap_prepare(bh, w->cw_kvset_cnt, sources);
+    if (!err)
+        err = kv_iterator_errors(w->cw_inputv, w->cw_kvset_cnt);
     if (ev(err))
         goto done;
     /* In the event this assert fails, at least one iterator is EOF and the idea
@@ -257,6 +259,10 @@ kcompact(struct cn_compaction_work *w, struct kvset_builder *bldr)
          * occur, but only grab the next value after pop() calls heapify().
          */
         bin_heap_pop(bh, NULL);
+        err = iter->kvi_err;
+        if (ev(err))
+            goto done;
+
         more = bin_heap_peek(bh, (void **)&curr);
         if (more) {
             iter = kvset_cursor_es_h2r(curr->src);

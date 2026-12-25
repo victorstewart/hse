@@ -23,6 +23,17 @@ struct cn_kv_item;
 struct cn_tree tree;
 struct kv_iterator dummy_kviter;
 
+bool
+cn_lcur_read(struct element_source *es, void **element);
+
+/* The only kvset, whose iterator fails when it shall read a certain key */
+static struct {
+    struct kv_iterator iter;
+    bool enabled;
+    int key;
+    int fail_key;
+} failing;
+
 void *
 _cn_get_tree(const struct cn *cn)
 {
@@ -175,10 +186,54 @@ _kvset_iter_val_get(
     return 0;
 }
 
+#define FAILING_KEYC 6
+
+static bool
+failing_next(struct element_source *es, void **element)
+{
+    static struct kv kvv[FAILING_KEYC];
+    struct cn_kv_item *item = &failing.iter.kvi_kv;
+    struct kv *kv = &kvv[failing.key];
+
+    if (failing.key == failing.fail_key) {
+        failing.iter.kvi_err = merr(EIO);
+        return false;
+    }
+    if (failing.key == NELEM(kvv))
+        return false;
+
+    snprintf(kv->kdata, sizeof(kv->kdata), "key%02d", failing.key++);
+    kv->klen = strlen(kv->kdata);
+    kv->vtype = VTYPE_UCVAL;
+    kv->seqno = 1;
+
+    memset(item, 0, sizeof(*item));
+    key2kobj(&item->kobj, kv->kdata, kv->klen);
+    item->vctx.kmd = kv;
+    item->vctx.nvals = 1;
+    item->src = es;
+    *element = item;
+
+    return true;
+}
+
+static int
+failing_cmp(const void *a, const void *b)
+{
+    return key_obj_cmp(&((struct cn_kv_item *)a)->kobj, &((struct cn_kv_item *)b)->kobj);
+}
+
 /* This is a mock */
 merr_t
 cn_lcur_init(struct cn_level_cursor *lcur)
 {
+    if (failing.enabled) {
+        lcur->cnlc_es = es_make(cn_lcur_read, 0, 0);
+        lcur->cnlc_esrcv[0] = &failing.iter.kvi_es;
+        lcur->cnlc_iterc = lcur->cnlc_level;
+        return lcur->cnlc_iterc ? bin_heap_create(1, failing_cmp, &lcur->cnlc_bh) : 0;
+    }
+
     /* Set number of iterators to some non-zero value so the code doesn't skip seek.
      */
     lcur->cnlc_iterc = 1;
@@ -189,6 +244,9 @@ cn_lcur_init(struct cn_level_cursor *lcur)
 merr_t
 cn_lcur_seek(struct cn_level_cursor *lcur, const void *key, uint32_t len)
 {
+    if (failing.enabled)
+        return bin_heap_prepare(lcur->cnlc_bh, lcur->cnlc_iterc, lcur->cnlc_esrcv);
+
     curr = head;
     while (curr) {
         int rc = keycmp(curr->kdata, curr->klen, key, len);
@@ -493,6 +551,71 @@ MTF_DEFINE_UTEST_PREPOST(cn_tree_cursor_test, with_ptomb, pre_test, post_test)
     ASSERT_TRUE(eof);
 
     cn_tree_cursor_destroy(&cur);
+
+    route_map_delete(tree.ct_route_map, rnode);
+    route_map_destroy(tree.ct_route_map);
+}
+
+/* A kvset that ends with an error must not look like one that ends. */
+MTF_DEFINE_UTEST_PREPOST(cn_tree_cursor_test, read_error, pre_test, post_test)
+{
+    const char ekey = 'z';
+    struct cn_tree_node tn;
+    struct route_node *rnode;
+
+    /* This one needs the real heaps. */
+    mapi_inject_unset(mapi_idx_bin_heap_create);
+    mapi_inject_unset(mapi_idx_bin_heap_destroy);
+    mapi_inject_unset(mapi_idx_bin_heap_prepare);
+    MOCK_UNSET(bin_heap, _bin_heap_peek);
+    MOCK_UNSET(bin_heap, _bin_heap_pop);
+
+    tree.ct_route_map = route_map_create(CN_FANOUT_MAX);
+    ASSERT_NE(NULL, tree.ct_route_map);
+    rnode = route_map_insert(tree.ct_route_map, &tn, &ekey, sizeof(ekey));
+    ASSERT_NE(NULL, rnode);
+
+    /* The last round is without an error. */
+    for (int fail_key = 1; fail_key <= FAILING_KEYC + 1; fail_key++) {
+        const bool fails = fail_key <= FAILING_KEYC;
+        struct cn_cursor cur = { .cncur_seqno = 10 };
+        struct kvs_cursor_element elem;
+        bool eof = false;
+        merr_t err;
+        int keyc;
+
+        memset(&failing, 0, sizeof(failing));
+        failing.iter.kvi_es = es_make(failing_next, NULL, NULL);
+        failing.enabled = true;
+        failing.fail_key = fails ? fail_key : -1;
+
+        ASSERT_EQ(0, cn_tree_cursor_create(&cur));
+        ASSERT_EQ(0, cn_tree_cursor_seek(&cur, "key", 3, NULL));
+
+        for (keyc = 0;; keyc++) {
+            char expect[32];
+
+            err = cn_tree_cursor_read(&cur, &elem, &eof);
+            if (err || eof)
+                break;
+
+            snprintf(expect, sizeof(expect), "key%02d", keyc);
+            ASSERT_EQ(0, cmp(expect, &elem));
+        }
+        ASSERT_EQ(fails ? EIO : 0, merr_errno(err));
+        ASSERT_EQ(!fails, eof);
+        if (fails)
+            ASSERT_LE(keyc, fail_key);
+        else
+            ASSERT_EQ(FAILING_KEYC, keyc);
+
+        /* It does not go away either. */
+        if (fails)
+            ASSERT_EQ(EIO, merr_errno(cn_tree_cursor_read(&cur, &elem, &eof)));
+
+        cn_tree_cursor_destroy(&cur);
+    }
+    failing.enabled = false;
 
     route_map_delete(tree.ct_route_map, rnode);
     route_map_destroy(tree.ct_route_map);

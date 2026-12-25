@@ -139,7 +139,7 @@ kvref_tab_putref(void *arg)
     }
 }
 
-static bool
+MTF_STATIC bool
 cn_lcur_read(struct element_source *, void **);
 
 MTF_STATIC merr_t
@@ -321,6 +321,9 @@ cn_lcur_seek(struct cn_level_cursor *lcur, const void *key, uint32_t len)
 
     err = bin_heap_prepare(lcur->cnlc_bh, lcur->cnlc_iterc, lcur->cnlc_esrcv);
 
+    for (i = 0; i < lcur->cnlc_iterc && !err; i++)
+        err = kvset_cursor_es_h2r(lcur->cnlc_esrcv[i])->kvi_err;
+
     return err;
 }
 
@@ -394,7 +397,7 @@ cn_lcur_advance(struct cn_level_cursor *lcur)
         rtn_ekey, lcur->cnlc_next_ekey, sizeof(lcur->cnlc_next_ekey), &lcur->cnlc_next_eklen);
 }
 
-static bool
+MTF_STATIC bool
 cn_lcur_read(struct element_source *es, void **element)
 {
     struct cn_level_cursor *lcur = container_of(es, struct cn_level_cursor, cnlc_es);
@@ -418,6 +421,13 @@ cn_lcur_read(struct element_source *es, void **element)
     *element = &lcur->cnlc_item;
 
     bin_heap_pop(lcur->cnlc_bh, (void **)&popme);
+
+    /* The iterator ended early, thus keys would be missing. */
+    if (ev(kvset_cursor_es_h2r(lcur->cnlc_item.src)->kvi_err)) {
+        lcur->cnlc_cncur->cncur_merr = kvset_cursor_es_h2r(lcur->cnlc_item.src)->kvi_err;
+        return false;
+    }
+
     return true;
 }
 

@@ -129,6 +129,8 @@ cn_spill_create(struct cn_compaction_work *w, struct spillctx **sctx_out)
     }
 
     err = bin_heap_prepare(s->bh, w->cw_kvset_cnt, s->bh_sources);
+    if (!err)
+        err = kv_iterator_errors(w->cw_inputv, w->cw_kvset_cnt);
     if (err)
         goto out;
 
@@ -433,6 +435,10 @@ cn_subspill(
          * occur, but only grab the next value after pop() calls heapify().
          */
         bin_heap_pop(bh, NULL);
+        err = iter->kvi_err;
+        if (err)
+            goto out;
+
         sctx->more = bin_heap_peek(bh, (void **)&sctx->curr);
 
         if (sctx->curr) {

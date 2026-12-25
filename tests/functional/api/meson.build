@@ -25,6 +25,13 @@ tests = {
             '-Wl,--wrap=viewset_insert',
         ],
     },
+    'media_error_test': {
+        'sources': syscall_fault_sources,
+        'dependencies': [
+            hse_test_support_dep,
+        ],
+        'link_args': syscall_fault_link_args,
+    },
     'transaction_api_test': {},
 }
 

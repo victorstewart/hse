@@ -49,6 +49,7 @@ struct kv_iterator {
     struct kv_iterator_ops *kvi_ops;
     struct kvs_rparams *kvi_rparams;
     bool kvi_eof;
+    merr_t kvi_err; /* why kvi_es ended, 0 if there are no more keys */
     struct element_source kvi_es;
     struct cn_kv_item kvi_kv;
 };
@@ -61,6 +62,21 @@ kv_iterator_release(struct kv_iterator **kvi)
             (*kvi)->kvi_ops->kvi_release(*kvi);
         *kvi = NULL;
     }
+}
+
+/* An iterator that fails ends like one that has no more keys.  Whoever merges iterators must thus
+ * ask for errors after each step that may advance them.  Otherwise the keys that could not be read
+ * would silently be missing.
+ */
+static inline merr_t
+kv_iterator_errors(struct kv_iterator **iterv, uint iterc)
+{
+    for (uint i = 0; i < iterc; i++) {
+        if (iterv[i]->kvi_err)
+            return iterv[i]->kvi_err;
+    }
+
+    return 0;
 }
 
 #endif

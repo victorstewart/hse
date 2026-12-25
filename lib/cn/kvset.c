@@ -1298,7 +1298,7 @@ kvset_lookup_val_direct(
     if (freeme)
         vlb_free(iov.iov_base, iov.iov_len);
 
-    return 0;
+    return err;
 }
 
 static merr_t
@@ -1399,17 +1399,13 @@ kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *
     if (vref->vb.vr_complen) {
         uint outlen;
 
-        err = 0;
-
         if (direct)
             err = kvset_lookup_val_direct_decompress(
                 ks, vbd, vref->vb.vr_index, vref->vb.vr_off, dst, copylen, omlen, &outlen);
-
-        if (!direct || err) {
+        else
             err = compress_lz4_ops.cop_decompress(src, omlen, dst, copylen, &outlen);
-            if (ev(err))
-                return err;
-        }
+        if (ev(err))
+            return err;
 
         if (ev(copylen == vref->vb.vr_len && outlen != copylen)) {
             /* oops: full size buffer, but not able to decompress all data */
@@ -1421,13 +1417,14 @@ kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *
         if (direct) {
             err = kvset_lookup_val_direct(
                 ks, vbd, vref->vb.vr_index, vref->vb.vr_off, vbuf->b_buf, vbuf->b_buf_sz, copylen);
-            if (!ev(err))
-                goto done;
-
-            err = 0; /* fall through to memcpy */
+            /* Don't try again through the memory map, that ends with a SIGBUS
+             * if the media is bad.
+             */
+            if (ev(err))
+                return err;
+        } else {
+            memcpy(dst, src, copylen);
         }
-
-        memcpy(dst, src, copylen);
     }
 
 done:
@@ -2681,8 +2678,8 @@ kvset_cursor_next(struct element_source *es, void **element)
 
     *element = 0;
 
-    kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
-    if (kvi->kvi_eof)
+    kvi->kvi_err = kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
+    if (ev(kvi->kvi_err) || kvi->kvi_eof)
         return false;
 
     kv->src = es;

@@ -534,8 +534,8 @@ _kvset_cursor_next(struct element_source *es, void **element)
 
     *element = 0;
 
-    _kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
-    if (kvi->kvi_eof)
+    kvi->kvi_err = _kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
+    if (kvi->kvi_err || kvi->kvi_eof)
         return false;
 
     kv->src = es;
