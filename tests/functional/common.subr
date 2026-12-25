@@ -125,6 +125,8 @@ cmd () {
 # }
 cleanup () {
     rm -rf "$home" >&2
+    # kmt keeps its check files outside of the home.
+    rm -f "/var/tmp/kmt-${home//[^[:alnum:]]/-}"* >&2
 }
 
 kvdb_create () {
