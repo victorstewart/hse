@@ -72,8 +72,7 @@ mbio_ring_init(struct io_uring *ring, uint32_t depth)
     /* Do not interrupt the submitting thread for each completion.  It collects
      * them when it waits or polls.  Kernels before 5.19 reject the flags.
      */
-    rc = io_uring_queue_init(
-        depth, ring, IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
+    rc = io_uring_queue_init(depth, ring, IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
     if (rc == -EINVAL)
         rc = io_uring_queue_init(depth, ring, 0);
 
@@ -213,7 +212,8 @@ mbio_reap(struct mpool_mbio *mbio, bool wait)
         const int res = cqe->res;
 
         io_uring_cqe_seen(&mbio->ring, cqe);
-        mbio_req_complete(mbio, req, res);
+        if (HSE_LIKELY(req))
+            mbio_req_complete(mbio, req, res);
     }
 }
 
@@ -278,16 +278,29 @@ mbio_req_drop(struct mbio_req *req)
         free(req->iov);
 }
 
+/* Returns the error of the context rather than that of the request, because the latter
+ * is reported by mpool_mbio_wait().
+ */
 static merr_t
 mbio_req_submit(struct mpool_mbio *mbio, struct mbio_req *req)
 {
-    struct mpool_mbio_tag *tag = req->tag;
     struct io_uring_sqe *sqe;
     int rc;
 
-    /* The submission queue has an entry for each request, and is empty now. */
+    mbio->free = req->next;
+    mbio->inflight++;
+    req->tag->pending++;
+
+    /* There is an entry for each request, unless entries are left from failures below. */
     sqe = io_uring_get_sqe(&mbio->ring);
-    assert(sqe);
+    if (ev(!sqe)) {
+        io_uring_submit(&mbio->ring);
+        sqe = io_uring_get_sqe(&mbio->ring);
+    }
+    if (ev(!sqe)) {
+        mbio_req_complete(mbio, req, -EAGAIN);
+        return mbio->err;
+    }
 
     if (req->write)
         io_uring_prep_writev(sqe, req->io.fd, req->iov, req->iovc, req->io.off);
@@ -295,23 +308,21 @@ mbio_req_submit(struct mpool_mbio *mbio, struct mbio_req *req)
         io_uring_prep_readv(sqe, req->io.fd, req->iov, req->iovc, req->io.off);
     io_uring_sqe_set_data(sqe, req);
 
-    mbio->free = req->next;
-    mbio->inflight++;
-    tag->pending++;
-
     do {
         rc = io_uring_submit(&mbio->ring);
-    } while (rc == -EINTR);
+    } while (rc == -EINTR || (rc > 0 && io_uring_sq_ready(&mbio->ring) > 0));
 
-    if (ev(rc != 1)) {
-        /* The kernel did not take the request, but its entry is still queued.
-         * The error prevents any later submission, which would include it.
+    if (ev(io_uring_sq_ready(&mbio->ring) > 0)) {
+        /* The kernel did not take the request, for instance because it is short of
+         * memory.  That is no reason to fail, so do it synchronously.  The entry cannot
+         * be withdrawn, but it is not read before the next submission.
          */
-        mbio_req_complete(mbio, req, rc < 0 && rc != -EAGAIN ? rc : -EIO);
-        return mpool_mbio_wait(mbio, tag);
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, NULL);
+        mbio_req_complete(mbio, req, -EAGAIN);
     }
 
-    return 0;
+    return mbio->err;
 }
 
 static merr_t
