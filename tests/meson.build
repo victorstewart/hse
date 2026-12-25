@@ -23,7 +23,7 @@ add_test_setup(
     'default',
     env: run_env,
     is_default: not meson.is_subproject(),
-    exclude_suites: ['long', 'non-deterministic', 'stress', 'stress-large', 'nightly-small'] + additional_suite_exclusions
+    exclude_suites: ['long', 'powercut', 'non-deterministic', 'stress', 'stress-large', 'nightly-small'] + additional_suite_exclusions
 )
 
 add_test_setup(
@@ -36,7 +36,7 @@ add_test_setup(
     'ci',
     env: run_env,
     is_default: false,
-    exclude_suites: ['long', 'smoke', 'non-deterministic', 'stress', 'stress-large', 'nightly-small'] + additional_suite_exclusions
+    exclude_suites: ['long', 'powercut', 'smoke', 'non-deterministic', 'stress', 'stress-large', 'nightly-small'] + additional_suite_exclusions
 )
 
 subdir('fixtures')
@@ -46,5 +46,6 @@ subdir('mocks')
 
 subdir('unit')
 subdir('functional')
+subdir('crash')
 subdir('stress')
 subdir('benchmarks')
