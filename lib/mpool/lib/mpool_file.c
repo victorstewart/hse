@@ -74,12 +74,19 @@ mpool_file_open(
 
     if (create) {
         if (!sparse) {
+            /* This is advisory. Without the space, a write may fail later on. */
             rc = posix_fallocate(fd, 0, capacity);
-            ev(rc);
+            if (ev(rc)) {
+                log_warn("cannot allocate %zu bytes for file %s: %s", capacity, name, strerror(rc));
+                sparse = true;
+            }
         }
-        if (sparse || rc < 0) {
+        if (sparse) {
             rc = ftruncate(fd, capacity);
-            ev(rc);
+            if (rc == -1) {
+                err = merr(errno);
+                goto errout;
+            }
         }
 
         rc = fsync(dirfd);

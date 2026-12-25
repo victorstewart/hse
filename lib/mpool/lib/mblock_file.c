@@ -1225,6 +1225,7 @@ merr_t
 mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, int iovc, off_t off)
 {
     struct mblock_io io;
+    size_t rdlen = 0;
     merr_t err;
 
     if (iovc == 0)
@@ -1235,8 +1236,14 @@ mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, in
         return err;
 
     hse_wmesg_tls = "mbread";
-    err = mbfp->dataio.read(io.fd, io.off, iov, iovc, 0, NULL);
+    err = mbfp->dataio.read(io.fd, io.off, iov, iovc, 0, &rdlen);
     hse_wmesg_tls = "-";
+
+    /* The file is as large as the space that was allocated from it, unless somebody
+     * truncated it.
+     */
+    if (!err && ev(rdlen != io.len))
+        err = merr(EIO);
 
     return err;
 }

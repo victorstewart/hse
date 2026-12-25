@@ -16,3 +16,10 @@ io_fault_link_args = [
     '-Wl,--wrap=fsync',
     '-Wl,--wrap=pwritev64',
 ]
+syscall_fault_sources = files('syscall_fault.c')
+syscall_fault_link_args = [
+    '-Wl,--wrap=preadv64',
+    '-Wl,--wrap=pwritev64',
+    '-Wl,--wrap=copy_file_range',
+    '-Wl,--wrap=posix_fallocate64',
+]

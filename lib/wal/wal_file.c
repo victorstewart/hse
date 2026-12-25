@@ -543,6 +543,8 @@ wal_file_read(struct wal_file *wfile, char *buf, size_t len)
         err = mpool_file_read(wfile->mpf, off, buf, len, &cc);
         if (err)
             return err;
+        if (ev(cc == 0))
+            return merr(EIO); /* The file is too short. */
 
         buf += cc;
         off += cc;
@@ -592,7 +594,9 @@ wal_file_write_prep(
         if (err)
             return err;
 
-        assert(cc >= roundsz);
+        if (ev(cc < roundsz))
+            return merr(EIO);
+
         memcpy((void *)abuf, rdbuf, roundsz);
     }
 

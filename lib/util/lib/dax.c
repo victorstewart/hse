@@ -88,7 +88,7 @@ dax_path_is_fsdax(const char *path, bool *isdax)
     }
 
     rc = posix_fallocate(fd, 0, fsize);
-    if (rc < 0) {
+    if (rc) {
         err = merr(rc);
         goto out;
     }

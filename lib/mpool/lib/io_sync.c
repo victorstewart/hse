@@ -41,87 +41,79 @@ iolen(const struct iovec *iov, int cnt)
     return len;
 }
 
-merr_t
-io_sync_read(int src_fd, off_t off, const struct iovec *iov, int iovcnt, int flags, size_t *rdlen)
+/* Transfer all of @iov.  The kernel is free to transfer less than it was asked for, for instance
+ * because of a signal, therefore go on until everything is done.  Only the end of the file
+ * ends a read early, and the caller learns about it from @donelen.
+ */
+static merr_t
+io_sync_rw(
+    const bool write,
+    const int fd,
+    const off_t start,
+    const struct iovec *iov,
+    int iovcnt,
+    size_t *donelen)
 {
-    const struct iovec *curiov;
-    int left;
-    off_t start;
+    const size_t total = iolen(iov, iovcnt);
+    size_t done = 0, skip = 0;
 
-    curiov = iov;
-    left = iovcnt;
-    start = off;
-
-    while (left > 0) {
+    while (done < total) {
+        struct iovec part;
         ssize_t cc;
-        size_t len;
-        int cnt;
 
-        cnt = min_t(int, left, IOV_MAX);
-
-        len = iolen(curiov, cnt);
-
-        /* Pass flags to preadv2(). Not available on fc25. */
-        cc = preadv(src_fd, curiov, cnt, off);
-        if (cc != len) {
-            if (cc == -1)
-                return merr(errno);
-            ev(1);
-            off += cc;
-            goto out;
+        while (skip >= iov->iov_len) {
+            skip -= iov->iov_len;
+            iov++;
+            iovcnt--;
         }
 
-        off += cc;
-        left -= cnt;
-        curiov += cnt;
+        if (skip > 0) {
+            /* Finish the partially transferred buffer first. */
+            part.iov_base = (char *)iov->iov_base + skip;
+            part.iov_len = iov->iov_len - skip;
+        }
+
+        {
+            const struct iovec *curiov = skip > 0 ? &part : iov;
+            const int cnt = skip > 0 ? 1 : min_t(int, iovcnt, IOV_MAX);
+
+            /* Pass flags to preadv2() and pwritev2(). Not available on fc25. */
+            cc = write ? pwritev(fd, curiov, cnt, start + done)
+                       : preadv(fd, curiov, cnt, start + done);
+        }
+
+        if (cc == -1) {
+            if (errno == EINTR)
+                continue;
+            return merr(errno);
+        }
+
+        if (cc == 0) {
+            if (write)
+                return merr(EIO);
+            break;
+        }
+
+        done += cc;
+        skip += cc;
     }
 
-out:
-    if (rdlen)
-        *rdlen = off - start;
+    if (donelen)
+        *donelen = done;
 
     return 0;
 }
 
 merr_t
+io_sync_read(int src_fd, off_t off, const struct iovec *iov, int iovcnt, int flags, size_t *rdlen)
+{
+    return io_sync_rw(false, src_fd, off, iov, iovcnt, rdlen);
+}
+
+merr_t
 io_sync_write(int dst_fd, off_t off, const struct iovec *iov, int iovcnt, int flags, size_t *wrlen)
 {
-    const struct iovec *curiov;
-    int left;
-    off_t start;
-
-    curiov = iov;
-    left = iovcnt;
-    start = off;
-
-    while (left > 0) {
-        size_t cc, len;
-        int cnt;
-
-        cnt = min_t(int, left, IOV_MAX);
-
-        len = iolen(curiov, cnt);
-
-        /* Pass flags to pwritev2(). Not available on fc25. */
-        cc = pwritev(dst_fd, curiov, cnt, off);
-        if (cc != len) {
-            if (cc == -1)
-                return merr(errno);
-            ev(1);
-            off += cc;
-            goto out;
-        }
-
-        off += cc;
-        left -= cnt;
-        curiov += cnt;
-    }
-
-out:
-    if (wrlen)
-        *wrlen = off - start;
-
-    return 0;
+    return io_sync_rw(true, dst_fd, off, iov, iovcnt, wrlen);
 }
 
 merr_t
@@ -170,13 +162,20 @@ io_sync_msync(void *addr, size_t len, int flags)
 merr_t
 io_sync_clone(int src_fd, off_t src_off, int tgt_fd, off_t tgt_off, size_t len, int flags)
 {
-    size_t left = len, cc;
+    size_t left = len;
     off_t cur_soff = src_off, cur_toff = tgt_off;
+    ssize_t cc;
 
     do {
-        cc = copy_file_range(src_fd, &cur_soff, tgt_fd, &cur_toff, len, 0);
-        if (cc == -1)
+        /* Never ask for more than what is left, otherwise the copy goes on past the end of
+         * the range after a short one, and overwrites what comes next in the target.
+         */
+        cc = copy_file_range(src_fd, &cur_soff, tgt_fd, &cur_toff, left, 0);
+        if (cc == -1) {
+            if (errno == EINTR)
+                continue;
             return merr(errno);
+        }
 
         left -= cc;
 
@@ -186,9 +185,7 @@ io_sync_clone(int src_fd, off_t src_off, int tgt_fd, off_t tgt_off, size_t len, 
         if ((left + (cur_soff - src_off) != len) || (left + (cur_toff - tgt_off) != len))
             return merr(EBUG);
 
-    } while (left > 0 && cc > 0);
-
-    assert(left == 0);
+    } while (left > 0 && cc != 0);
 
     return left > 0 ? merr(EIO) : 0;
 }

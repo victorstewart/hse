@@ -189,6 +189,16 @@ components = {
             'link_args': io_fault_link_args,
             'enabled': liburing_dep.found(),
         },
+        'io_sync_test': {
+            'sources': [files('mpool/common.c'), syscall_fault_sources],
+            'include_directories': [
+                mpool_internal_includes,
+            ],
+            'dependencies': [
+                hse_test_support_dep,
+            ],
+            'link_args': syscall_fault_link_args,
+        },
         'mdc_test': {
             'sources': files('mpool/common.c'),
             'include_directories': [
