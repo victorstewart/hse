@@ -91,7 +91,7 @@ val_make(uint64_t *buf, uint32_t key, uint32_t g)
     const uint32_t r = mix(key * 1000003ul + g);
     const size_t maxv[] = { 9, 100, 1000, 5000, 5000, 5000, 20000, 20000 };
     const size_t max = r % 500 == 0 ? VLEN_MAX : maxv[r % 8];
-    const size_t len = r / 8 % max;
+    const size_t len = 1 + r / 8 % max;
 
     memcpy(buf, pattern + r % (VLEN_MAX / 8), len);
     if (len >= 8) {
