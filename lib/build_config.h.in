@@ -28,6 +28,7 @@
 #mesondefine SUPPORTS_ATTR_WEAK
 
 #mesondefine HAVE_IO_URING
+#mesondefine IO_URING_DEFAULT
 #mesondefine HAVE_PMEM
 
 #mesondefine WITH_COVERAGE

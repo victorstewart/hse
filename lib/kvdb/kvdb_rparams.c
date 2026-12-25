@@ -3,6 +3,8 @@
  * SPDX-FileCopyrightText: Copyright 2015 Micron Technology, Inc.
  */
 
+#include "build_config.h"
+
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -1592,7 +1594,11 @@ static const struct param_spec pspecs[] = {
         .ps_stringify = param_default_stringify,
         .ps_jsonify = param_default_jsonify,
         .ps_default_value = {
+#ifdef IO_URING_DEFAULT
+            .as_uscalar = true,
+#else
             .as_uscalar = false,
+#endif
         },
     },
 };

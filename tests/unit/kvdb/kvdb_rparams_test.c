@@ -943,7 +943,11 @@ MTF_DEFINE_UTEST_PRE(kvdb_rparams_test, storage_io_uring_enabled, test_pre)
     ASSERT_EQ((uintptr_t)ps->ps_validate, (uintptr_t)param_default_validator);
     ASSERT_EQ((uintptr_t)ps->ps_stringify, (uintptr_t)param_default_stringify);
     ASSERT_EQ((uintptr_t)ps->ps_jsonify, (uintptr_t)param_default_jsonify);
+#ifdef IO_URING_DEFAULT
+    ASSERT_EQ(true, params.io_uring_enable);
+#else
     ASSERT_EQ(false, params.io_uring_enable);
+#endif
 }
 
 MTF_DEFINE_UTEST_PRE(kvdb_rparams_test, mclass_policies, test_pre)

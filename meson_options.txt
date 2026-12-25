@@ -22,5 +22,7 @@ option('rpath', type: 'boolean', value: false,
     description: 'Add an RPATH to executables upon install')
 option('io-uring', type: 'feature', value: 'auto',
     description: 'Include io_uring support')
+option('io-uring-default', type: 'boolean', value: false,
+    description: 'Enable io_uring unless a KVDB is configured otherwise, for running all tests with it')
 option('pmem', type: 'feature', value: 'auto',
     description: 'Include PMEM support')

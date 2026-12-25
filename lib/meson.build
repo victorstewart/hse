@@ -35,6 +35,7 @@ build_config_h_data = configuration_data({
     'SUPPORTS_ATTR_WARN_UNUSED_RESULT': cc.has_function_attribute('warn_unused_result'),
     'SUPPORTS_ATTR_WEAK': cc.has_function_attribute('weak'),
     'HAVE_IO_URING': liburing_dep.found(),
+    'IO_URING_DEFAULT': get_option('io-uring-default'),
     'HAVE_PMEM': libpmem_dep.found(),
     'WITH_COVERAGE': get_option('b_coverage'),
     'WITH_INVARIANTS': get_option('debug'),
