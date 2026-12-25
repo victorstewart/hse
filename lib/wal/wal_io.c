@@ -16,6 +16,10 @@
 
 #include "wal.h"
 #include "wal_file.h"
+#include "wal_io.h"
+
+/* Larger writes take longer than the change of metadata that zeroing avoids. */
+#define WAL_ZERO_WRITE_MAX (64ul << KB_SHIFT)
 
 static struct kmem_cache *iowcache HSE_READ_MOSTLY;
 static struct workqueue_struct *iowq HSE_READ_MOSTLY;
@@ -44,6 +48,10 @@ struct wal_io {
     atomic_ulong *io_doff;
     atomic_int io_stopped;
 
+    bool io_threaded;
+    struct wal_minmax_info io_info; /* of the write between wal_io_start() and wal_io_end() */
+    uint64_t io_len;
+
     struct wal_fileset *io_wfset;
     struct wal_file *io_wfile;
     struct wal_iocb *io_cb;
@@ -52,19 +60,14 @@ struct wal_io {
     struct work_struct io_work;
 };
 
+/* Switch to the file for the given gen if necessary, and get a reference on it. */
 static merr_t
-wal_io_submit(struct wal_io_work *iow)
+wal_io_file_get(struct wal_io *io, uint64_t gen)
 {
-    struct wal_io *io;
-    size_t buflen;
     merr_t err = 0;
-    uint64_t gen, cgen;
-
-    io = iow->iow_io;
-    buflen = iow->iow_len;
+    uint64_t cgen;
 
     cgen = atomic_read(&io->io_gen);
-    gen = iow->iow_gen;
     if (gen > cgen) {
         atomic_set(&io->io_gen, gen);
         if (io->io_wfile) {
@@ -81,9 +84,7 @@ wal_io_submit(struct wal_io_work *iow)
     }
 
     if (!io->io_wfile) {
-        merr_t err;
-
-        err = wal_file_open(io->io_wfset, gen, iow->iow_index, false, &io->io_wfile);
+        err = wal_file_open(io->io_wfset, gen, io->io_index, false, &io->io_wfile);
         if (err)
             return err;
 
@@ -91,6 +92,72 @@ wal_io_submit(struct wal_io_work *iow)
     }
 
     assert(io->io_wfile);
+
+    return 0;
+}
+
+merr_t
+wal_io_start(
+    struct wal_io *io,
+    char *buf,
+    uint64_t len,
+    uint64_t gen,
+    struct wal_minmax_info *info,
+    bool bufwrap,
+    struct wal_file_io *fio)
+{
+    merr_t err;
+
+    assert(!io->io_threaded);
+
+    err = wal_io_file_get(io, gen);
+    if (err)
+        return err;
+
+    err = wal_file_write_prep(io->io_wfile, buf, len, bufwrap, fio);
+    if (err) {
+        wal_file_put(io->io_wfile);
+        return err;
+    }
+
+    io->io_info = *info;
+    io->io_len = len;
+
+    return 0;
+}
+
+void
+wal_io_end(struct wal_io *io, merr_t err)
+{
+    if (!err) {
+        wal_file_minmax_update(io->io_wfile, &io->io_info);
+        atomic_add(io->io_doff, io->io_len);
+    }
+
+    io->io_cb->iocb_sync(io->io_cb->cbarg, err);
+    wal_file_put(io->io_wfile);
+}
+
+void
+wal_io_zero_ahead(struct wal_io *io)
+{
+    if (io->io_len <= WAL_ZERO_WRITE_MAX)
+        wal_file_zero_ahead(io->io_wfile);
+}
+
+static merr_t
+wal_io_submit(struct wal_io_work *iow)
+{
+    struct wal_io *io;
+    size_t buflen;
+    merr_t err;
+
+    io = iow->iow_io;
+    buflen = iow->iow_len;
+
+    err = wal_io_file_get(io, iow->iow_gen);
+    if (err)
+        return err;
 
     err = wal_file_write(io->io_wfile, iow->iow_buf, buflen, iow->iow_bufwrap);
     if (err) {
@@ -204,7 +271,12 @@ wal_io_enqueue(
 }
 
 struct wal_io *
-wal_io_create(struct wal_fileset *wfset, uint32_t index, atomic_ulong *doff, struct wal_iocb *iocb)
+wal_io_create(
+    struct wal_fileset *wfset,
+    uint32_t index,
+    atomic_ulong *doff,
+    struct wal_iocb *iocb,
+    bool threaded)
 {
     struct wal_io *io;
     size_t sz;
@@ -229,8 +301,12 @@ wal_io_create(struct wal_fileset *wfset, uint32_t index, atomic_ulong *doff, str
     io->io_wfset = wfset;
     io->io_cb = iocb;
 
-    INIT_WORK(&io->io_work, wal_io_worker);
-    queue_work(iowq, &io->io_work);
+    io->io_threaded = threaded;
+
+    if (threaded) {
+        INIT_WORK(&io->io_work, wal_io_worker);
+        queue_work(iowq, &io->io_work);
+    }
 
     return io;
 }
@@ -246,7 +322,7 @@ wal_io_destroy(struct wal_io *io)
     cv_signal(&io->io_cv);
     mutex_unlock(&io->io_lock);
 
-    while (atomic_read(&io->io_stopped) == 0)
+    while (io->io_threaded && atomic_read(&io->io_stopped) == 0)
         cpu_relax();
 
     mutex_destroy(&io->io_lock);

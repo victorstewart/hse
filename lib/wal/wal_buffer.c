@@ -4,6 +4,7 @@
  */
 
 #include <hse/logging/logging.h>
+#include <hse/mpool/mpool.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/page.h>
 #include <hse/util/platform.h>
@@ -17,6 +18,10 @@
 #include "wal_file.h"
 #include "wal_io.h"
 #include "wal_omf.h"
+
+/* Large ranges are split into writes of this size, which are done in parallel. */
+#define WAL_WRITE_CHUNK (1ul << MB_SHIFT)
+#define WAL_MBIO_DEPTH  16
 
 /* clang-format off */
 
@@ -46,7 +51,8 @@ struct wal_buffer {
 };
 
 struct wal_bufset {
-    struct workqueue_struct *wbs_flushwq;
+    struct workqueue_struct *wbs_flushwq; /* NULL if wbs_mbio is set */
+    struct mpool_mbio       *wbs_mbio;
 
     uint32_t    wbs_buf_durbytes;
 
@@ -62,46 +68,44 @@ struct wal_bufset {
 
 /* clang-format on */
 
+/* A range of a buffer with complete records of a single gen */
+struct wal_buffer_range {
+    char *buf;
+    uint64_t len;
+    uint64_t gen;
+    struct wal_minmax_info info;
+    bool wrap;
+};
+
 /*
- * Flush worker routine - for a specific buffer
+ * Get the next range to flush, which starts at the flush offset and ends at or
+ * before 'coff', and advance the flush offset.
  *
- * Waits for a sequential range of buffer to be completely filled
- * by the client threads without any gap or holes.
- *
- * Queues an IO work to the log writer thread.
- *
+ * Waits for the range to be completely filled by the client threads without any
+ * gap or holes.
  */
-static void
-wal_buffer_flush_worker(struct work_struct *work)
+static merr_t
+wal_buffer_range_next(struct wal_buffer *wb, uint64_t coff, struct wal_buffer_range *range)
 {
-    struct wal_buffer *wb;
     struct wal_rechdr_omf *rhdr;
     struct wal_minmax_info info = {};
     char *buf;
-    uint64_t coff, foff, prev_foff, cgen, rgen, start_foff, flushb = 0, buflen, flags;
+    uint64_t foff, prev_foff, cgen, rgen, start_foff, buflen, flags;
     uint32_t rhlen, dur_bytes;
     size_t bufsz, bufasz;
-    merr_t err;
     bool wrap;
 
-    wb = container_of(work, struct wal_buffer, wb_fwork);
-
-    coff = atomic_read(&wb->wb_offset_head);
     rhlen = wal_rechdr_len(WAL_VERSION);
     dur_bytes = wb->wb_bs->wbs_buf_durbytes;
     bufsz = wb->wb_bs->wbs_buf_sz;
     bufasz = wb->wb_bs->wbs_buf_allocsz;
 
-restart:
     foff = atomic_read(&wb->wb_foff);
     info.min_seqno = info.min_gen = info.min_txid = UINT64_MAX;
     info.max_seqno = info.max_gen = info.max_txid = 0;
     wrap = false;
 
-    if (coff == foff) {
-        atomic_set(&wb->wb_flushing, 0);
-        return;
-    }
+    assert(foff < coff);
 
     cgen = 0;
     prev_foff = foff;
@@ -119,8 +123,7 @@ restart:
                 if (recoff == WAL_ROFF_RECOV_ERR) {
                     skiprec = true;
                 } else {
-                    err = ENODATA;
-                    goto exit;
+                    return merr(ENODATA);
                 }
                 break;
             }
@@ -186,20 +189,55 @@ restart:
 
     if (buf + buflen - wb->wb_buf > bufasz) {
         assert(buf + buflen - wb->wb_buf <= bufasz);
-        err = merr(EBUG);
-        goto exit;
+        return merr(EBUG);
     }
 
-    err = wal_io_enqueue(wb->wb_io, buf, buflen, cgen, &info, !!atomic_read(&wb->wb_wrap));
-    if (err)
-        goto exit;
-
-    flushb += (foff - start_foff);
+    range->buf = buf;
+    range->len = buflen;
+    range->gen = cgen;
+    range->info = info;
+    range->wrap = !!atomic_read(&wb->wb_wrap);
 
     atomic_set(&wb->wb_wrap, wrap ? 1 : 0);
 
-    if (foff < coff)
-        goto restart;
+    return 0;
+}
+
+/*
+ * Flush worker routine - for a specific buffer
+ *
+ * Queues an IO work to the log writer thread for each range.
+ */
+static void
+wal_buffer_flush_worker(struct work_struct *work)
+{
+    struct wal_buffer *wb;
+    uint64_t coff, foff, flushb = 0;
+    merr_t err = 0;
+
+    wb = container_of(work, struct wal_buffer, wb_fwork);
+
+    coff = atomic_read(&wb->wb_offset_head);
+
+    if (coff == atomic_read(&wb->wb_foff)) {
+        atomic_set(&wb->wb_flushing, 0);
+        return;
+    }
+
+    while ((foff = atomic_read(&wb->wb_foff)) < coff) {
+        struct wal_buffer_range range;
+
+        err = wal_buffer_range_next(wb, coff, &range);
+        if (err)
+            goto exit;
+
+        err = wal_io_enqueue(
+            wb->wb_io, range.buf, range.len, range.gen, &range.info, range.wrap);
+        if (err)
+            goto exit;
+
+        flushb += range.len;
+    }
 
     assert(foff == coff);
 
@@ -218,6 +256,130 @@ exit:
     atomic_set(&wb->wb_flushing, 0);
 }
 
+/* Start to write all but the last chunk, and return the last one in 'fio'. */
+static merr_t
+wal_bufset_write_start(
+    struct mpool_mbio *mbio,
+    struct wal_file_io *fio,
+    struct mpool_mbio_tag *tag)
+{
+    while (fio->len > WAL_WRITE_CHUNK) {
+        merr_t err;
+
+        err = mpool_mbio_file_write(mbio, fio->mpf, fio->off, fio->buf, WAL_WRITE_CHUNK, tag);
+        if (err)
+            return err;
+
+        fio->buf += WAL_WRITE_CHUNK;
+        fio->off += WAL_WRITE_CHUNK;
+        fio->len -= WAL_WRITE_CHUNK;
+    }
+
+    return 0;
+}
+
+merr_t
+wal_bufset_flush_sync(struct wal_bufset *wbs)
+{
+    struct mpool_mbio *mbio = wbs->wbs_mbio;
+    uint64_t coffv[WAL_BUF_MAX];
+    merr_t err;
+    bool done;
+
+    INVARIANT(mbio);
+
+    if ((err = atomic_read(&wbs->wbs_err)))
+        return err;
+
+    wal_bufset_curoff(wbs, NELEM(coffv), coffv);
+
+    /* A round writes one range of each buffer.  The next range of a buffer must wait,
+     * because it can share a page with the previous one, or need a new file.
+     */
+    do {
+        struct mpool_mbio_tag tagv[WAL_BUF_MAX] = { 0 };
+        bool startedv[WAL_BUF_MAX] = { 0 };
+        struct wal_file_io last = { 0 };
+        int lastx = -1;
+
+        done = true;
+
+        for (int i = 0; i < wbs->wbs_bufc && !err; ++i) {
+            struct wal_buffer *wb = wbs->wbs_bufv + i;
+            struct wal_buffer_range range;
+            struct wal_file_io fio;
+
+            if (atomic_read(&wb->wb_foff) >= coffv[i])
+                continue;
+
+            err = wal_buffer_range_next(wb, coffv[i], &range);
+            if (err)
+                break;
+
+            err = wal_io_start(
+                wb->wb_io, range.buf, range.len, range.gen, &range.info, range.wrap, &fio);
+            if (err)
+                break;
+
+            startedv[i] = true;
+
+            if (atomic_read(&wb->wb_foff) < coffv[i])
+                done = false;
+
+            /* This thread has to wait anyway, so it does the last write of the round
+             * itself.  In particular, a sync of a single dirty buffer costs just that.
+             */
+            if (last.len > 0) {
+                err = mpool_mbio_file_write(
+                    mbio, last.mpf, last.off, last.buf, last.len, &tagv[lastx]);
+                if (err)
+                    break;
+            }
+
+            last = fio;
+            lastx = i;
+
+            err = wal_bufset_write_start(mbio, &last, &tagv[i]);
+        }
+
+        while (!err && last.len > 0) {
+            size_t cc;
+
+            err = mpool_file_write(last.mpf, last.off, last.buf, last.len, &cc);
+            if (!err) {
+                assert(PAGE_ALIGNED(cc));
+                last.buf += cc;
+                last.off += cc;
+                last.len -= cc;
+            }
+        }
+
+        /* An error affects all buffers, because the waiters depend on all of them.  The
+         * first one to be accounted for is the one that is certainly complete.
+         */
+        for (int i = wbs->wbs_bufc - 1; i >= 0; --i) {
+            merr_t err2;
+
+            if (!startedv[i])
+                continue;
+
+            err2 = mpool_mbio_wait(mbio, &tagv[i]);
+            err = err ?: err2;
+            wal_io_end(wbs->wbs_bufv[i].wb_io, err);
+        }
+
+        for (int i = 0; i < wbs->wbs_bufc && !err; ++i) {
+            if (startedv[i])
+                wal_io_zero_ahead(wbs->wbs_bufv[i].wb_io);
+        }
+    } while (!err && !done);
+
+    if (err)
+        atomic_set(&wbs->wbs_err, err);
+
+    return err;
+}
+
 /*
  * WAL bufset routines
  */
@@ -228,7 +390,8 @@ wal_bufset_open(
     size_t bufsz,
     uint32_t dur_bytes,
     atomic_ulong *ingestgen,
-    struct wal_iocb *iocb)
+    struct wal_iocb *iocb,
+    struct mpool *mp)
 {
     struct wal_bufset *wbs;
     uint32_t i, j, k;
@@ -295,6 +458,14 @@ wal_bufset_open(
 
     threads = wbs->wbs_bufc;
 
+    /* With asynchronous I/O, the thread that calls wal_bufset_flush_sync() does all
+     * the work.
+     */
+    wbs->wbs_mbio = mpool_mbio_create(mp, WAL_MBIO_DEPTH);
+    wal_fileset_mbio_set(wfset, wbs->wbs_mbio);
+    if (wbs->wbs_mbio)
+        goto create_io;
+
     /*
      * Setting both the "min" and "max" in flushwq to 'threads' enables WAL to recover from
      * crashes that happen in a few seconds after startup, i.e., if the crash happens before
@@ -313,10 +484,11 @@ wal_bufset_open(
     if (err)
         goto errout;
 
+create_io:
     for (i = 0; i < threads; i++) {
         struct wal_buffer *wb = wbs->wbs_bufv + i;
 
-        wb->wb_io = wal_io_create(wfset, i, &wb->wb_doff, iocb);
+        wb->wb_io = wal_io_create(wfset, i, &wb->wb_doff, iocb, !wbs->wbs_mbio);
         if (!wb->wb_io)
             goto errout;
     }
@@ -360,7 +532,10 @@ wal_bufset_close(struct wal_bufset *wbs)
         vlb_free(wb->wb_buf, wbs->wbs_buf_allocsz);
     }
 
-    wal_io_fini();
+    if (wbs->wbs_mbio)
+        mpool_mbio_destroy(wbs->wbs_mbio);
+    else
+        wal_io_fini();
 #ifndef NDEBUG
     wal_bufset_stats_dump(wbs);
 #endif
@@ -475,6 +650,12 @@ wal_bufset_reclaim(struct wal_bufset *wbs, uint64_t gen)
     }
 }
 
+bool
+wal_bufset_is_sync(const struct wal_bufset *wbs)
+{
+    return wbs->wbs_mbio;
+}
+
 merr_t
 wal_bufset_flush(struct wal_bufset *wbs, struct wal_flush_stats *wbfsp)
 {
@@ -484,6 +665,8 @@ wal_bufset_flush(struct wal_bufset *wbs, struct wal_flush_stats *wbfsp)
 
     if (!wbs)
         return merr(EINVAL);
+
+    assert(!wbs->wbs_mbio);
 
     wq = wbs->wbs_flushwq;
 
@@ -526,6 +709,24 @@ wal_bufset_flush(struct wal_bufset *wbs, struct wal_flush_stats *wbfsp)
     }
 
     return 0;
+}
+
+uint64_t
+wal_bufset_maxlen(struct wal_bufset *wbs, uint64_t *bufsz)
+{
+    uint64_t maxlen = 0;
+
+    for (int i = 0; i < wbs->wbs_bufc; ++i) {
+        struct wal_buffer *wb = wbs->wbs_bufv + i;
+        const uint64_t tail = atomic_read_acq(&wb->wb_offset_tail);
+        const uint64_t head = atomic_read(&wb->wb_offset_head);
+
+        maxlen = max_t(uint64_t, maxlen, head - tail);
+    }
+
+    *bufsz = wbs->wbs_buf_sz;
+
+    return maxlen;
 }
 
 uint32_t

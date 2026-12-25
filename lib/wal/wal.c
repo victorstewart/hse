@@ -48,6 +48,12 @@ struct wal {
     struct list_head sync_waiters;
     struct cv        sync_cv;
 
+    /* The following are for wal_flush_sync(), and protected by sync_mutex. */
+    bool             flushing;
+    uint64_t         flush_startc;
+    uint64_t         flush_donec;
+    struct cv        flush_cv;
+
     struct mutex timer_mutex HSE_L1D_ALIGNED;
     bool         sync_pending;
     struct cv    timer_cv;
@@ -166,6 +172,94 @@ wal_dirty_exceeds_threshold(struct wal *wal, const uint32_t flushc, uint64_t *fl
     return (tot_bytes > 0 && tot_bytes >= (buf_cnt * buf_thresh));
 }
 
+static HSE_ALWAYS_INLINE bool
+wal_sync_waiter_done(struct wal *wal, struct wal_sync_waiter *swait)
+{
+    return swait->ws_bufcnt <= wal_bufset_durcnt(wal->wbs, WAL_BUF_MAX, swait->ws_offv);
+}
+
+/* Wake all sync waiters whose data is durable.  If no flush is in progress, then also
+ * wake one of the others in order to start the next one.
+ */
+static void
+wal_sync_waiters_wake(struct wal *wal, merr_t err)
+{
+    bool leader = wal->flushing;
+    struct wal_sync_waiter *swait;
+
+    list_for_each_entry(swait, &wal->sync_waiters, ws_link) {
+        if (err || wal_sync_waiter_done(wal, swait)) {
+            swait->ws_err = err;
+            cv_signal(&swait->ws_cv);
+        } else if (!leader) {
+            leader = true;
+            cv_signal(&swait->ws_cv);
+        }
+    }
+}
+
+/* Called for each buffer that wal_bufset_flush_sync() has written */
+static void
+wal_flush_sync_cb(void *cbarg, merr_t err)
+{
+    struct wal *wal = cbarg;
+
+    if (err)
+        atomic_set(&wal->error, err);
+
+    mutex_lock(&wal->sync_mutex);
+    wal_sync_waiters_wake(wal, err);
+    mutex_unlock(&wal->sync_mutex);
+}
+
+/* Flush in the context of the caller, who holds sync_mutex and has checked that no
+ * other flush is in progress.  The mutex is released during the flush, such that
+ * others can queue up for the next one.
+ */
+static merr_t
+wal_flush_sync_locked(struct wal *wal)
+{
+    merr_t err;
+
+    assert(!wal->flushing);
+    wal->flushing = true;
+    wal->flush_startc++;
+    mutex_unlock(&wal->sync_mutex);
+
+    err = wal_bufset_flush_sync(wal->wbs);
+    if (err)
+        atomic_set(&wal->error, err);
+
+    mutex_lock(&wal->sync_mutex);
+    wal->flushing = false;
+    wal->flush_donec++;
+    wal_sync_waiters_wake(wal, err);
+    cv_broadcast(&wal->flush_cv);
+
+    return err;
+}
+
+/* Return when all records that were allocated before the call are durable. */
+static merr_t
+wal_flush_sync(struct wal *wal)
+{
+    uint64_t need;
+    merr_t err = 0;
+
+    mutex_lock(&wal->sync_mutex);
+
+    /* A flush that is in progress may have missed the latest records. */
+    need = wal->flush_startc + 1;
+    while (wal->flushing && wal->flush_donec < need)
+        cv_wait(&wal->flush_cv, &wal->sync_mutex, "walflush");
+
+    if (wal->flush_donec < need)
+        err = wal_flush_sync_locked(wal);
+    mutex_unlock(&wal->sync_mutex);
+
+    return err;
+}
+
 static void
 wal_timer(struct work_struct *work)
 {
@@ -188,7 +282,21 @@ wal_timer(struct work_struct *work)
         sleep_ns = dur_ns;
 
         rid = atomic_read(&wal->wal_rid);
-        if (rid != rid_last || closing) {
+        if ((rid != rid_last || closing) && wal_bufset_is_sync(wal->wbs)) {
+            uint64_t bufsz, maxlen;
+
+            rid_last = rid;
+
+            err = wal_flush_sync(wal);
+            if (err)
+                continue;
+
+            maxlen = wal_bufset_maxlen(wal->wbs, &bufsz);
+            wal_throttle_sensor_set(wal, bufsz, maxlen);
+
+            lag = get_time_ns() - tstart;
+            sleep_ns = (lag >= sleep_ns || closing) ? 0 : sleep_ns - lag;
+        } else if (rid != rid_last || closing) {
             struct wal_flush_stats stats;
             rid_last = rid;
 
@@ -312,6 +420,21 @@ wal_sync_impl(struct wal *wal, struct wal_sync_waiter *swait)
     mutex_lock(&wal->sync_mutex);
     list_add_tail(&swait->ws_link, &wal->sync_waiters);
 
+    /* Group commit: one of the waiters flushes for all who wait at that time. */
+    if (wal_bufset_is_sync(wal->wbs)) {
+        while (!swait->ws_err && !wal_sync_waiter_done(wal, swait)) {
+            swait->ws_err = atomic_read(&wal->error);
+            if (swait->ws_err)
+                break;
+
+            if (wal->flushing)
+                cv_timedwait(&swait->ws_cv, &wal->sync_mutex, wal->dur_ms, "walsync");
+            else
+                wal_flush_sync_locked(wal);
+        }
+        goto done;
+    }
+
     /* Notify the timer worker */
     mutex_lock(&wal->timer_mutex);
     wal->sync_pending = true;
@@ -322,6 +445,7 @@ wal_sync_impl(struct wal *wal, struct wal_sync_waiter *swait)
            !swait->ws_err)
         cv_timedwait(&swait->ws_cv, &wal->sync_mutex, wal->dur_ms, "walsync");
 
+done:
     list_del(&swait->ws_link);
     mutex_unlock(&wal->sync_mutex);
 
@@ -670,6 +794,7 @@ wal_open(
 
     mutex_init(&wal->sync_mutex);
     cv_init(&wal->sync_cv);
+    cv_init(&wal->flush_cv);
     INIT_LIST_HEAD(&wal->sync_waiters);
     wal->sync_pending = false;
 
@@ -760,8 +885,9 @@ wal_open(
 
     wal->wiocb.iocb = wal_ionotify_cb;
     wal->wiocb.cbarg = wal;
+    wal->wiocb.iocb_sync = wal_flush_sync_cb;
     wal->wbs = wal_bufset_open(
-        wal->wfset, wal->dur_bufsz, wal->dur_bytes, &wal->wal_ingestgen, &wal->wiocb);
+        wal->wfset, wal->dur_bufsz, wal->dur_bytes, &wal->wal_ingestgen, &wal->wiocb, mp);
     if (!wal->wbs) {
         err = merr(ENOMEM);
         goto errout;
@@ -831,6 +957,7 @@ wal_close(struct wal *wal)
 
     mutex_destroy(&wal->sync_mutex);
     cv_destroy(&wal->sync_cv);
+    cv_destroy(&wal->flush_cv);
 
     mutex_destroy(&wal->timer_mutex);
     cv_destroy(&wal->timer_cv);

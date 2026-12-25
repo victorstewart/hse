@@ -42,6 +42,7 @@ struct wal_minmax_info {
 struct wal_iocb {
     void *cbarg;
     void (*iocb)(void *cbarg, merr_t err);
+    void (*iocb_sync)(void *cbarg, merr_t err); /* for wal_io_end() */
 };
 
 struct wal_flush_stats {

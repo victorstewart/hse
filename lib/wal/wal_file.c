@@ -8,6 +8,7 @@
 
 #include <hse/ikvdb/cndb.h>
 #include <hse/logging/logging.h>
+#include <hse/mpool/mpool.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/list.h>
 #include <hse/util/mutex.h>
@@ -21,6 +22,12 @@
 #define WAL_FILE_HDR_LEN      (PAGE_SIZE)
 #define WAL_FILE_HDR_OFF      (0)
 #define WAL_FILE_NAME_LEN_MAX (64)
+
+/* Zero this much at a time.  Start when less than WAL_ZERO_LOW is left, and that far
+ * ahead of the records if nothing is left, in order not to get in their way.
+ */
+#define WAL_ZERO_LEN (1l << MB_SHIFT)
+#define WAL_ZERO_LOW (WAL_ZERO_LEN / 4)
 
 struct wal_fileset {
     struct mutex lock HSE_ACP_ALIGNED;
@@ -36,6 +43,9 @@ struct wal_fileset {
     uint32_t flags;
     merr_t err;
     void *repbuf;
+
+    struct mpool_mbio *mbio;
+    char *zeroes;
 };
 
 struct wal_file {
@@ -53,6 +63,9 @@ struct wal_file {
     char *addr;
     int fileid;
     bool close;
+    struct mpool_mbio_tag ztag; /* write of zeroes from zoff to zend */
+    off_t zoff;
+    off_t zend;
     char name[WAL_FILE_NAME_LEN_MAX];
 };
 
@@ -214,8 +227,58 @@ wal_fileset_close(
     INIT_LIST_HEAD(&wfset->active);
     wal_fileset_reclaim(wfset, ingestseq, ingestgen, txhorizon, true);
 
+    if (wfset->zeroes)
+        munmap(wfset->zeroes, WAL_ZERO_LEN);
     mutex_destroy(&wfset->lock);
     free(wfset);
+}
+
+void
+wal_fileset_mbio_set(struct wal_fileset *wfset, struct mpool_mbio *mbio)
+{
+    if (mbio && !wfset->zeroes) {
+        void *mem = mmap(NULL, WAL_ZERO_LEN, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (mem != MAP_FAILED)
+            wfset->zeroes = mem;
+    }
+
+    wfset->mbio = mbio;
+}
+
+/* The space of a file is allocated in advance, but the first write to each block still has
+ * to change the metadata of the file system.  A synchronous write waits for that, which can
+ * take longer than the write itself.  Therefore, write zeroes ahead of the records in the
+ * background.  A replay cannot tell the difference, because unwritten space reads as zeroes.
+ */
+void
+wal_file_zero_ahead(struct wal_file *wfile)
+{
+    struct wal_fileset *wfset = wfile->wfset;
+    off_t off;
+    merr_t err;
+
+    if (!wfset->zeroes || wfile->ztag.pending > 0 || wfile->woff + WAL_ZERO_LOW <= wfile->zend)
+        return;
+
+    off = wfile->zend > wfile->woff ? wfile->zend : PAGE_ALIGN(wfile->woff) + WAL_ZERO_LOW;
+    if (off + WAL_ZERO_LEN > wfset->capacity)
+        return;
+
+    wfile->zoff = off;
+    wfile->zend = off + WAL_ZERO_LEN;
+
+    /* An error also makes the next write of records fail. */
+    err = mpool_mbio_file_write(
+        wfset->mbio, wfile->mpf, off, wfset->zeroes, WAL_ZERO_LEN, &wfile->ztag);
+    ev(err);
+}
+
+/* Zeroes must not overwrite records, and the file must stay open. */
+static merr_t
+wal_file_zero_wait(struct wal_file *wfile)
+{
+    return wfile->ztag.pending > 0 ? mpool_mbio_wait(wfile->wfset->mbio, &wfile->ztag) : 0;
 }
 
 merr_t
@@ -317,6 +380,10 @@ wal_file_complete(struct wal_fileset *wfset, struct wal_file *wfile)
     struct wal_file *cur = NULL, *next;
     merr_t err;
 
+    err = wal_file_zero_wait(wfile);
+    if (err)
+        return err;
+
     err = mpool_file_sync(wfile->mpf);
     if (err)
         return err;
@@ -404,7 +471,12 @@ wal_file_read(struct wal_file *wfile, char *buf, size_t len)
 }
 
 merr_t
-wal_file_write(struct wal_file *wfile, char *buf, size_t len, bool bufwrap)
+wal_file_write_prep(
+    struct wal_file *wfile,
+    char *buf,
+    size_t len,
+    bool bufwrap,
+    struct wal_file_io *fio)
 {
     merr_t err;
     char *abuf;
@@ -457,24 +529,48 @@ wal_file_write(struct wal_file *wfile, char *buf, size_t len, bool bufwrap)
 
     assert(PAGE_ALIGNED(abuf) && PAGE_ALIGNED(aoff) && PAGE_ALIGNED(alen));
 
-    while (alen > 0) {
-        size_t cc;
-
-        err = mpool_file_write(wfile->mpf, aoff, (const char *)abuf, alen, &cc);
+    if (aoff + alen > wfile->zoff) {
+        err = wal_file_zero_wait(wfile);
         if (err)
             return err;
-
-        assert(PAGE_ALIGNED(cc));
-        abuf += cc;
-        aoff += cc;
-        alen -= cc;
     }
+
+    fio->mpf = wfile->mpf;
+    fio->buf = abuf;
+    fio->off = aoff;
+    fio->len = alen;
 
     /* Bring the buffer addr and file offset to the same alignment if it mismatched */
     if (adjust_woff)
         wfile->woff += roundsz;
 
     wfile->woff += len;
+
+    return 0;
+}
+
+merr_t
+wal_file_write(struct wal_file *wfile, char *buf, size_t len, bool bufwrap)
+{
+    struct wal_file_io fio;
+    merr_t err;
+
+    err = wal_file_write_prep(wfile, buf, len, bufwrap, &fio);
+    if (err)
+        return err;
+
+    while (fio.len > 0) {
+        size_t cc;
+
+        err = mpool_file_write(fio.mpf, fio.off, fio.buf, fio.len, &cc);
+        if (err)
+            return err;
+
+        assert(PAGE_ALIGNED(cc));
+        fio.buf += cc;
+        fio.off += cc;
+        fio.len -= cc;
+    }
 
     return 0;
 }

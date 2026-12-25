@@ -11,6 +11,7 @@
 
 struct wal;
 struct wal_fileset;
+struct mpool_mbio;
 struct wal_file;
 struct wal_replay_gen_info;
 struct wal_replay_info;
@@ -39,6 +40,16 @@ wal_fileset_version_set(struct wal_fileset *wfset, uint32_t version);
 void
 wal_fileset_flags_set(struct wal_fileset *wfset, uint32_t flags);
 
+/* Allow for wal_file_zero_ahead().  The context must exist until all files are completed,
+ * or it is destroyed.
+ */
+void
+wal_fileset_mbio_set(struct wal_fileset *wfset, struct mpool_mbio *mbio);
+
+/* Prepare the file for small synchronous writes that will follow. */
+void
+wal_file_zero_ahead(struct wal_file *wfile);
+
 merr_t
 wal_file_open(
     struct wal_fileset *wfset,
@@ -64,6 +75,25 @@ wal_file_read(struct wal_file *walf, char *buf, size_t len);
 
 merr_t
 wal_file_write(struct wal_file *wfile, char *buf, size_t len, bool bufwrap);
+
+/* A page aligned write to a wal file */
+struct wal_file_io {
+    struct mpool_file *mpf;
+    char *buf;
+    off_t off;
+    size_t len;
+};
+
+/* Prepare a write, which the caller must complete before it prepares the next one for
+ * the same file, since the two may share a page.
+ */
+merr_t
+wal_file_write_prep(
+    struct wal_file *wfile,
+    char *buf,
+    size_t len,
+    bool bufwrap,
+    struct wal_file_io *fio);
 
 void
 wal_file_minmax_update(struct wal_file *wfile, struct wal_minmax_info *info);
