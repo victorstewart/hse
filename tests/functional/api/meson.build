@@ -8,17 +8,30 @@ tests = {
     'cursor_reuse_test': {},
     'error_api_test': {},
     'hse_api_test': {},
+    'io_uring_test': {
+        'sources': io_fault_sources,
+        'dependencies': [
+            hse_test_support_dep,
+        ],
+        'link_args': io_fault_link_args,
+        'enabled': liburing_dep.found(),
+    },
     'kvdb_api_test': {},
     'kvs_api_test': {},
     'transaction_api_test': {},
 }
 
 foreach t, params : tests
+    if not params.get('enabled', true)
+        continue
+    endif
+
     t_exe = executable(
         t,
         '@0@.c'.format(t),
         params.get('sources', []),
         c_args: params.get('c_args', []),
+        link_args: params.get('link_args', []),
         include_directories: [
             hse_include_directories,
             tools_includes,

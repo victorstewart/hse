@@ -178,6 +178,17 @@ components = {
                 hse_test_support_dep,
             ],
         },
+        'mbio_test': {
+            'sources': [files('mpool/common.c'), io_fault_sources],
+            'include_directories': [
+                mpool_internal_includes,
+            ],
+            'dependencies': [
+                hse_test_support_dep,
+            ],
+            'link_args': io_fault_link_args,
+            'enabled': liburing_dep.found(),
+        },
         'mdc_test': {
             'sources': files('mpool/common.c'),
             'include_directories': [
@@ -287,11 +298,16 @@ components = {
 unit_test_exes = []
 foreach c, tests : components
     foreach t, params : tests
+        if not params.get('enabled', true)
+            continue
+        endif
+
         t_exe = executable(
             t,
             c / '@0@.c'.format(t),
             params.get('sources', []),
             c_args: params.get('c_args', []),
+            link_args: params.get('link_args', []),
             include_directories: params.get('include_directories', []),
             dependencies: [
                 hse_mock_dep,
