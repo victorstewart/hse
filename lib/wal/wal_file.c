@@ -436,6 +436,9 @@ wal_file_close(struct wal_file *wfile)
     if (!wfile)
         return merr(EINVAL);
 
+    /* The worker must not use the file anymore. */
+    assert(wfile->zstate == WAL_ZERO_IDLE);
+
     err = mpool_file_close(wfile->mpf);
     if (err)
         return err;

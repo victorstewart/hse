@@ -14,6 +14,9 @@
 
 static struct io_fault (*_Atomic submit_fn)(uint64_t nr);
 static int (*_Atomic sync_fn)(int fd);
+static int (*_Atomic write_fn)(const struct iovec *iov, int iovc);
+static int (*_Atomic init_fn)(unsigned int flags);
+static int (*_Atomic fsync_fn)(int fd);
 static atomic_ulong submitc;
 static _Thread_local struct io_uring *last_ring;
 
@@ -25,6 +28,18 @@ int
 __real_fdatasync(int fd);
 int
 __wrap_fdatasync(int fd);
+ssize_t
+__real_pwritev64(int fd, const struct iovec *iov, int iovc, off_t off);
+ssize_t
+__wrap_pwritev64(int fd, const struct iovec *iov, int iovc, off_t off);
+int
+__real_io_uring_queue_init(unsigned int entries, struct io_uring *ring, unsigned int flags);
+int
+__wrap_io_uring_queue_init(unsigned int entries, struct io_uring *ring, unsigned int flags);
+int
+__real_fsync(int fd);
+int
+__wrap_fsync(int fd);
 
 void io_fault_inject(struct io_fault (*fn)(uint64_t nr))
 {
@@ -54,6 +69,61 @@ void
 io_fault_fdatasync(int (*fn)(int fd))
 {
     atomic_store(&sync_fn, fn);
+}
+
+void
+io_fault_pwritev(int (*fn)(const struct iovec *iov, int iovc))
+{
+    atomic_store(&write_fn, fn);
+}
+
+void
+io_fault_queue_init(int (*fn)(unsigned int flags))
+{
+    atomic_store(&init_fn, fn);
+}
+
+int
+__wrap_io_uring_queue_init(unsigned int entries, struct io_uring *ring, unsigned int flags)
+{
+    int (*fn)(unsigned int flags) = atomic_load(&init_fn);
+    const int rc = fn ? fn(flags) : 0;
+
+    return rc ? -rc : __real_io_uring_queue_init(entries, ring, flags);
+}
+
+void
+io_fault_fsync(int (*fn)(int fd))
+{
+    atomic_store(&fsync_fn, fn);
+}
+
+int
+__wrap_fsync(int fd)
+{
+    int (*fn)(int fd) = atomic_load(&fsync_fn);
+    const int rc = fn ? fn(fd) : 0;
+
+    if (rc) {
+        errno = rc;
+        return -1;
+    }
+
+    return __real_fsync(fd);
+}
+
+ssize_t
+__wrap_pwritev64(int fd, const struct iovec *iov, int iovc, off_t off)
+{
+    int (*fn)(const struct iovec *iov, int iovc) = atomic_load(&write_fn);
+    const int rc = fn ? fn(iov, iovc) : 0;
+
+    if (rc) {
+        errno = rc;
+        return -1;
+    }
+
+    return __real_pwritev64(fd, iov, iovc, off);
 }
 
 int

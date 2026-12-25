@@ -80,6 +80,8 @@ test_post(struct mtf_test_info *info)
 {
     io_fault_inject(NULL);
     io_fault_fdatasync(NULL);
+    io_fault_pwritev(NULL);
+    io_fault_queue_init(NULL);
 
     mpool_close(mp);
     trparams.io_uring = false;
@@ -374,6 +376,69 @@ MTF_DEFINE_UTEST_PREPOST(mbio_test, permanent_error, test_pre, test_post)
     ASSERT_EQ(0, merr_errno(err));
 }
 
+static atomic_int writec;
+
+static int
+rest_interrupted(const struct iovec *iov, int iovc)
+{
+    return writec++ < 3 ? EINTR : 0;
+}
+
+static int
+rest_fails(const struct iovec *iov, int iovc)
+{
+    writec++;
+
+    return EIO;
+}
+
+static struct io_fault
+fault_short_page(uint64_t nr)
+{
+    return (struct io_fault){ IO_FAULT_SHORT, PAGE_SIZE };
+}
+
+/* The rest of a short write is written synchronously, which can be interrupted or fail too. */
+MTF_DEFINE_UTEST_PREPOST(mbio_test, short_write_rest, test_pre, test_post)
+{
+    const struct iovec iov = { data, 1 << 20 }, riov = { readbuf, 1 << 20 };
+    struct mpool_mbio *mbio;
+    merr_t err;
+
+    for (int fail = 0; fail < 2; fail++) {
+        struct mpool_mbio_tag tag = {};
+        uint64_t mbid;
+
+        err = mpool_mblock_alloc(mp, HSE_MCLASS_CAPACITY, 0, &mbid, NULL);
+        ASSERT_EQ(0, merr_errno(err));
+        mbio = mpool_mbio_create(mp, DEPTH);
+        ASSERT_NE(NULL, mbio);
+
+        writec = 0;
+        io_fault_inject(fault_short_page);
+        io_fault_pwritev(fail ? rest_fails : rest_interrupted);
+        err = mpool_mbio_write(mbio, mbid, &iov, 1, &tag);
+        ASSERT_EQ(0, merr_errno(err));
+        err = mpool_mbio_wait(mbio, &tag);
+        ASSERT_EQ(fail ? EIO : 0, merr_errno(err));
+        ASSERT_EQ(fail ? 1 : 4, writec);
+        io_fault_inject(NULL);
+        io_fault_pwritev(NULL);
+        mpool_mbio_destroy(mbio);
+
+        if (!fail) {
+            err = mpool_mblock_commit(mp, mbid);
+            ASSERT_EQ(0, merr_errno(err));
+            memset(readbuf, 0, 1 << 20);
+            err = mpool_mblock_read(mp, mbid, &riov, 1, 0);
+            ASSERT_EQ(0, merr_errno(err));
+            ASSERT_EQ(0, memcmp(data, readbuf, 1 << 20));
+        }
+        err = mpool_mblock_delete(mp, mbid);
+        ASSERT_EQ(0, merr_errno(err));
+    }
+}
+
 MTF_DEFINE_UTEST_PREPOST(mbio_test, invalid_arguments, test_pre, test_post)
 {
     struct iovec iov = { data, PAGE_SIZE };
@@ -517,6 +582,14 @@ MTF_DEFINE_UTEST_PREPOST(mbio_test, commit_syncs, test_pre_one_file, test_post)
         err = mpool_mblock_commit(mp, mbidv[0]);
         ASSERT_EQ(0, merr_errno(err));
         ASSERT_EQ(2, syncc);
+
+        /* A clone is no write, but its data needs the sync as well. */
+        err = mpool_mblock_clone(mp, mbidv[0], 0, 0, &mbidv[1]);
+        ASSERT_EQ(0, merr_errno(err));
+        ASSERT_EQ(2, syncc);
+        err = mpool_mblock_commit(mp, mbidv[1]);
+        ASSERT_EQ(0, merr_errno(err));
+        ASSERT_EQ(3, syncc);
     }
 }
 
@@ -615,6 +688,89 @@ MTF_DEFINE_UTEST_PREPOST(mbio_test, concurrent_commits, test_pre_one_file, test_
         ASSERT_EQ(0, (intptr_t)rc);
     }
     ASSERT_EQ(2, syncc);
+}
+
+static int
+init_rejects_flags(unsigned int flags)
+{
+    return flags ? EINVAL : 0;
+}
+
+static int
+init_forbidden(unsigned int flags)
+{
+    return EPERM;
+}
+
+/* Is each file with data open with O_SYNC (1), none (0), or some (-1)? */
+static int
+data_files_osync(void)
+{
+    int nosync = 0, osync = 0;
+
+    for (int fd = 0; fd < 1024; fd++) {
+        const int flags = fcntl(fd, F_GETFL);
+
+        if (flags == -1 || !is_data(fd))
+            continue;
+        if ((flags & O_SYNC) == O_SYNC)
+            osync++;
+        else
+            nosync++;
+    }
+
+    return osync && nosync ? -1 : osync > 0;
+}
+
+/* Kernels before 5.19 do not know the flags for the ring. */
+MTF_DEFINE_UTEST_PREPOST(mbio_test, old_kernel, test_pre_one_file, test_post)
+{
+    merr_t err;
+
+    mpool_close(mp);
+    io_fault_queue_init(init_rejects_flags);
+    err = mpool_open(mtf_kvdb_home, &trparams, O_RDWR, &mp);
+    ASSERT_EQ(0, merr_errno(err));
+    ASSERT_TRUE(mpool_mbio_enabled(mp));
+
+    err = mpool_mblock_commit(mp, mblock_write_small(lcl_ti, true));
+    ASSERT_EQ(0, merr_errno(err));
+}
+
+/* A container may forbid io_uring.  Then, all writes must be synchronous again. */
+MTF_DEFINE_UTEST_PREPOST(mbio_test, forbidden, test_pre_one_file, test_post)
+{
+    merr_t err;
+
+    ASSERT_EQ(0, data_files_osync());
+
+    mpool_close(mp);
+    io_fault_queue_init(init_forbidden);
+    err = mpool_open(mtf_kvdb_home, &trparams, O_RDWR, &mp);
+    ASSERT_EQ(0, merr_errno(err));
+
+    ASSERT_FALSE(mpool_mbio_enabled(mp));
+    ASSERT_EQ(NULL, mpool_mbio_create(mp, DEPTH));
+    ASSERT_EQ(1, data_files_osync());
+
+    err = mpool_mblock_commit(mp, mblock_write_small(lcl_ti, false));
+    ASSERT_EQ(0, merr_errno(err));
+}
+
+/* If there is no ring later on, the caller writes synchronously, and the commit still syncs. */
+MTF_DEFINE_UTEST_PREPOST(mbio_test, no_more_rings, test_pre_one_file, test_post)
+{
+    merr_t err;
+
+    io_fault_queue_init(init_forbidden);
+    ASSERT_TRUE(mpool_mbio_enabled(mp));
+    ASSERT_EQ(NULL, mpool_mbio_create(mp, DEPTH));
+
+    syncc = 0;
+    io_fault_fdatasync(sync_ok);
+    err = mpool_mblock_commit(mp, mblock_write_small(lcl_ti, false));
+    ASSERT_EQ(0, merr_errno(err));
+    ASSERT_EQ(1, syncc);
 }
 
 MTF_END_UTEST_COLLECTION(mbio_test)

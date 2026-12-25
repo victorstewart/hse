@@ -227,6 +227,20 @@ components = {
             ]
         },
     },
+    'wal': {
+        'wal_file_test': {
+            'sources': [files('mpool/common.c'), io_fault_sources],
+            'include_directories': [
+                include_directories('.'),
+                include_directories('../../lib/wal'),
+            ],
+            'dependencies': [
+                hse_test_support_dep,
+            ],
+            'link_args': io_fault_link_args,
+            'enabled': liburing_dep.found(),
+        },
+    },
     'util': {
         'allocation_test': {},
         'atomic_test': {

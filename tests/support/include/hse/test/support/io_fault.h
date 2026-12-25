@@ -8,7 +8,9 @@
 
 #include <stdint.h>
 
-/* Inject faults into asynchronous I/O and fdatasync().
+#include <sys/uio.h>
+
+/* Inject faults into asynchronous I/O and the system calls that write data.
  *
  * A test that uses this adds io_fault_sources to its sources, and io_fault_link_args to its
  * arguments for the linker.
@@ -52,5 +54,29 @@ io_fault_inflight(void);
  */
 void
 io_fault_fdatasync(int (*fn)(int fd));
+
+/**
+ * io_fault_pwritev() - set the function that is called before each synchronous write
+ *
+ * @fn: may sleep, and returns 0 to go on, or the errno to fail with.  NULL stops the injection.
+ */
+void
+io_fault_pwritev(int (*fn)(const struct iovec *iov, int iovc));
+
+/**
+ * io_fault_queue_init() - set the function that is called before each creation of an io_uring
+ *
+ * @fn: returns 0 to go on, or the errno to fail with.  NULL stops the injection.
+ */
+void
+io_fault_queue_init(int (*fn)(unsigned int flags));
+
+/**
+ * io_fault_fsync() - set the function that is called before each fsync()
+ *
+ * @fn: returns 0 to go on, or the errno to fail with.  NULL stops the injection.
+ */
+void
+io_fault_fsync(int (*fn)(int fd));
 
 #endif

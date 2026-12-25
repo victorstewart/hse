@@ -4,6 +4,8 @@
  */
 
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -14,6 +16,7 @@
 #include <unistd.h>
 
 #include <sys/epoll.h>
+#include <sys/stat.h>
 
 #include <hse/experimental.h>
 #include <hse/hse.h>
@@ -38,10 +41,10 @@ collection_pre(struct mtf_test_info *info)
 {
     valbuf = malloc(VLEN_MAX);
     expectbuf = malloc(VLEN_MAX);
-    pattern = malloc(2 * VLEN_MAX);
+    pattern = malloc(3 * VLEN_MAX);
 
     /* Half of it can be compressed. */
-    for (size_t i = 0; i < 2 * VLEN_MAX / 8; i++)
+    for (size_t i = 0; i < 3 * VLEN_MAX / 8; i++)
         pattern[i] = i % 8 < 4 ? 0 : i * 0x9e3779b97f4a7c15ul;
 
     return 0;
@@ -71,6 +74,9 @@ test_post(struct mtf_test_info *info)
 {
     io_fault_inject(NULL);
     io_fault_fdatasync(NULL);
+    io_fault_pwritev(NULL);
+    io_fault_queue_init(NULL);
+    io_fault_fsync(NULL);
     full_compact = false;
 
     return 0;
@@ -483,6 +489,361 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error_each, test_pre, test_po
     }
     ASSERT_GT(fault_nr, 10);
 
+    err = hse_kvdb_drop(mtf_kvdb_home);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+}
+
+/* The WAL writes zeroes ahead of the records on another thread, one mebibyte at a time. */
+static bool
+is_zero_ahead(const struct iovec *iov, int iovc)
+{
+    const char *buf = iov->iov_base;
+
+    return iovc == 1 && iov->iov_len == 1 << 20 && !buf[0] && !memcmp(buf, buf + 1, 4095);
+}
+
+static atomic_int zeroc;
+
+static int
+slow_zeroes(const struct iovec *iov, int iovc)
+{
+    if (is_zero_ahead(iov, iovc))
+        usleep(mix(atomic_fetch_add(&zeroc, 1)) % 20000);
+
+    return 0;
+}
+
+static int
+fail_zeroes(const struct iovec *iov, int iovc)
+{
+    return is_zero_ahead(iov, iovc) ? EIO : 0;
+}
+
+static int
+fail_records(const struct iovec *iov, int iovc)
+{
+    return is_zero_ahead(iov, iovc) ? 0 : EIO;
+}
+
+#define ZTHREADS 4
+#define ZSYNCS   900                  /* enough for the WAL to switch to new files a few times */
+#define KEYC_ENV "IO_URING_TEST_KEYC" /* number of keys of each thread */
+
+struct zero_worker {
+    pthread_t tid;
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    int idx;
+    int keyc;
+    hse_err_t err;
+};
+
+/* Many small syncs make the WAL write zeroes ahead, and then a large one catches up with them. */
+static void *
+zero_worker(void *arg)
+{
+    struct zero_worker *w = arg;
+    uint64_t *buf = malloc(VLEN_MAX);
+
+    for (int i = 0; i < ZSYNCS && !w->err; i++) {
+        const int c = mix(i * ZTHREADS + w->idx) % 25 ? 1 : 12;
+
+        for (int j = 0; j < c && !w->err; j++) {
+            const uint32_t k = w->keyc * ZTHREADS + w->idx;
+
+            memcpy(buf, pattern + 4 + k % 1000 * 8, VLEN_MAX);
+            buf[0] = k;
+            w->err = hse_kvs_put(
+                w->kvs, 0, NULL, &k, sizeof(k), buf, c > 1 ? VLEN_MAX : 1000 + k % 3000);
+            w->keyc += !w->err;
+        }
+        if (!w->err)
+            w->err = hse_kvdb_sync(w->kvdb, 0);
+    }
+    free(buf);
+
+    return NULL;
+}
+
+/* Open the KVDB in a new process, like the restart after a crash, and verify the keys of each
+ * thread there.
+ */
+static void
+restart_verify(
+    struct mtf_test_info *lcl_ti,
+    const char *home,
+    int keyc0,
+    int keyc1,
+    int keyc2,
+    int keyc3)
+{
+    char self[PATH_MAX] = "", cmd[3 * PATH_MAX];
+
+    ASSERT_GT(readlink("/proc/self/exe", self, sizeof(self) - 1), 0);
+    snprintf(
+        cmd, sizeof(cmd), "%s=%d,%d,%d,%d '%s' -C '%s' -1 replay", KEYC_ENV, keyc0, keyc1, keyc2,
+        keyc3, self, home);
+    ASSERT_EQ(0, system(cmd));
+}
+
+static void
+zero_ahead(struct mtf_test_info *lcl_ti, int (*fn)(const struct iovec *iov, int iovc))
+{
+    struct zero_worker workerv[ZTHREADS] = {};
+    char copy[PATH_MAX + 16], cmd[5 * PATH_MAX];
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    hse_err_t err;
+
+    kvdb_make(lcl_ti);
+    kvdb = kvdb_open(lcl_ti, true, true, &kvs);
+    ASSERT_NE(NULL, kvdb);
+
+    io_fault_pwritev(fn);
+    for (int i = 0; i < ZTHREADS; i++) {
+        workerv[i].kvdb = kvdb;
+        workerv[i].kvs = kvs;
+        workerv[i].idx = i;
+        ASSERT_EQ(0, pthread_create(&workerv[i].tid, NULL, zero_worker, &workerv[i]));
+    }
+    for (int i = 0; i < ZTHREADS; i++) {
+        pthread_join(workerv[i].tid, NULL);
+        ASSERT_EQ(0, hse_err_to_errno(workerv[i].err));
+    }
+
+    /* All is in the WAL.  Copy it as a crash would leave it. */
+    snprintf(copy, sizeof(copy), "%s-copy", mtf_kvdb_home);
+    snprintf(
+        cmd, sizeof(cmd), "rm -rf '%s' && cp -R --sparse=always '%s' '%s' && rm -f '%s/kvdb.pid'",
+        copy, mtf_kvdb_home, copy, copy);
+    ASSERT_EQ(0, system(cmd));
+
+    /* The close completes the files while zeroes may still be written. */
+    err = fxt_kvdb_teardown(mtf_kvdb_home, kvdb);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+    io_fault_pwritev(NULL);
+
+    restart_verify(
+        lcl_ti, copy, workerv[0].keyc, workerv[1].keyc, workerv[2].keyc, workerv[3].keyc);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", copy);
+    ASSERT_EQ(0, system(cmd));
+}
+
+/* This is the new process of restart_verify(). */
+MTF_DEFINE_UTEST_PREPOST(io_uring_test, replay, test_pre, test_post)
+{
+    const char *env = getenv(KEYC_ENV);
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    int keycv[ZTHREADS];
+    hse_err_t err;
+
+    if (!env)
+        return;
+
+    ASSERT_EQ(4, sscanf(env, "%d,%d,%d,%d", &keycv[0], &keycv[1], &keycv[2], &keycv[3]));
+    kvdb = kvdb_open(lcl_ti, true, true, &kvs);
+    ASSERT_NE(NULL, kvdb);
+
+    for (int i = 0; i < ZTHREADS; i++) {
+        ASSERT_GT(keycv[i], 0);
+
+        for (int n = 0; n < keycv[i]; n++) {
+            const uint32_t k = n * ZTHREADS + i;
+            size_t len;
+            bool found;
+
+            err = hse_kvs_get(kvs, 0, NULL, &k, sizeof(k), &found, valbuf, VLEN_MAX, &len);
+            ASSERT_EQ(0, hse_err_to_errno(err));
+            ASSERT_TRUE(found);
+            ASSERT_TRUE(len == VLEN_MAX || len == 1000 + k % 3000);
+            ASSERT_EQ(k, valbuf[0]);
+            ASSERT_EQ(0, memcmp(valbuf + 1, pattern + 5 + k % 1000 * 8, len - 8));
+        }
+    }
+
+    err = hse_kvdb_close(kvdb);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+}
+
+/* The zeroes must never overwrite records, no matter how late they are written. */
+MTF_DEFINE_UTEST_PREPOST(io_uring_test, zeroes_slow, test_pre, test_post)
+{
+    atomic_store(&zeroc, 0);
+    zero_ahead(lcl_ti, slow_zeroes);
+    ASSERT_GT(zeroc, 10);
+}
+
+/* The zeroes are not essential. */
+MTF_DEFINE_UTEST_PREPOST(io_uring_test, zeroes_fail, test_pre, test_post)
+{
+    zero_ahead(lcl_ti, fail_zeroes);
+}
+
+static atomic_int initc;
+
+static int
+init_fails_often(unsigned int flags)
+{
+    return mix(atomic_fetch_add(&initc, 1)) % 3 ? ENOMEM : 0;
+}
+
+/* Without a ring, the same code must do synchronous I/O. */
+MTF_DEFINE_UTEST_PREPOST(io_uring_test, ring_errors, test_pre, test_post)
+{
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    hse_err_t err;
+
+    kvdb_make(lcl_ti);
+    full_compact = true;
+    atomic_store(&initc, 0);
+
+    for (int round = 0; round < 8; round++) {
+        /* Let the check at the open succeed. */
+        io_fault_queue_init(NULL);
+        kvdb = kvdb_open(lcl_ti, true, round % 2, &kvs);
+        ASSERT_NE(NULL, kvdb);
+        io_fault_queue_init(init_fails_often);
+
+        verify(lcl_ti, kvs);
+        for (int i = 0; i < 3; i++) {
+            update(lcl_ti, kvs, KEYC / 6, false);
+            err = hse_kvdb_sync(kvdb, 0);
+            ASSERT_EQ(0, hse_err_to_errno(err));
+        }
+        compact(lcl_ti, kvdb, 30);
+        verify(lcl_ti, kvs);
+
+        err = hse_kvdb_close(kvdb);
+        ASSERT_EQ(0, hse_err_to_errno(err));
+    }
+    ASSERT_GT(initc, 30);
+    io_fault_queue_init(NULL);
+
+    kvdb = kvdb_open(lcl_ti, false, true, &kvs);
+    ASSERT_NE(NULL, kvdb);
+    verify(lcl_ti, kvs);
+    err = fxt_kvdb_teardown(mtf_kvdb_home, kvdb);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+}
+
+static atomic_int fsyncc;
+
+/* HSE does this for a directory in which it has created a file. */
+static int
+dir_sync_fails(int fd)
+{
+    struct stat st;
+
+    if (fstat(fd, &st) == -1 || !S_ISDIR(st.st_mode))
+        return 0;
+
+    atomic_fetch_add(&fsyncc, 1);
+
+    return EIO;
+}
+
+struct sync_worker {
+    pthread_t tid;
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    int idx;
+    int keyc; /* keys that were synced */
+    int err;
+};
+
+static void *
+sync_worker(void *arg)
+{
+    struct sync_worker *w = arg;
+    uint64_t *buf = malloc(VLEN_MAX);
+
+    while (!w->err && w->keyc < 100000) {
+        const uint32_t k = w->keyc * ZTHREADS + w->idx;
+        hse_err_t err;
+
+        memcpy(buf, pattern + 4 + k % 1000 * 8, VLEN_MAX);
+        buf[0] = k;
+        err = hse_kvs_put(w->kvs, 0, NULL, &k, sizeof(k), buf, VLEN_MAX);
+        if (!err)
+            err = hse_kvdb_sync(w->kvdb, 0);
+        w->err = hse_err_to_errno(err);
+        w->keyc += !w->err;
+    }
+    free(buf);
+
+    return NULL;
+}
+
+/* The WAL cannot create its next file.  All threads that wait for a sync must get an error, and
+ * what was synced before must remain.
+ */
+MTF_DEFINE_UTEST_PREPOST(io_uring_test, wal_file_error, test_pre, test_post)
+{
+    struct sync_worker workerv[ZTHREADS] = {};
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    hse_err_t err;
+
+    kvdb_make(lcl_ti);
+    kvdb = kvdb_open(lcl_ti, true, true, &kvs);
+    ASSERT_NE(NULL, kvdb);
+
+    for (int i = 0; i < ZTHREADS; i++) {
+        workerv[i].kvdb = kvdb;
+        workerv[i].kvs = kvs;
+        workerv[i].idx = i;
+        ASSERT_EQ(0, pthread_create(&workerv[i].tid, NULL, sync_worker, &workerv[i]));
+    }
+    usleep(500000);
+    atomic_store(&fsyncc, 0);
+    io_fault_fsync(dir_sync_fails);
+    for (int i = 0; i < ZTHREADS; i++) {
+        struct timespec ts;
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 60;
+        ASSERT_EQ(0, pthread_timedjoin_np(workerv[i].tid, NULL, &ts));
+        ASSERT_NE(0, workerv[i].err);
+        ASSERT_GT(workerv[i].keyc, 0);
+    }
+    ASSERT_GT(fsyncc, 0);
+    io_fault_fsync(NULL);
+    hse_kvdb_close(kvdb);
+
+    restart_verify(
+        lcl_ti, mtf_kvdb_home, workerv[0].keyc, workerv[1].keyc, workerv[2].keyc, workerv[3].keyc);
+    err = hse_kvdb_drop(mtf_kvdb_home);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+}
+
+/* A small sync writes synchronously.  See wal_error for the asynchronous writes. */
+MTF_DEFINE_UTEST_PREPOST(io_uring_test, wal_error_small, test_pre, test_post)
+{
+    struct hse_kvdb *kvdb;
+    struct hse_kvs *kvs;
+    hse_err_t err;
+
+    kvdb_make(lcl_ti);
+    kvdb = kvdb_open(lcl_ti, true, true, &kvs);
+    ASSERT_NE(NULL, kvdb);
+
+    err = hse_kvs_put(kvs, 0, NULL, "a", 1, "1", 1);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+    err = hse_kvdb_sync(kvdb, 0);
+    ASSERT_EQ(0, hse_err_to_errno(err));
+
+    io_fault_pwritev(fail_records);
+    hse_kvs_put(kvs, 0, NULL, "b", 1, "2", 1);
+    err = hse_kvdb_sync(kvdb, 0);
+    ASSERT_NE(0, hse_err_to_errno(err));
+
+    io_fault_pwritev(NULL);
+    err = hse_kvdb_sync(kvdb, 0);
+    ASSERT_NE(0, hse_err_to_errno(err));
+
+    hse_kvdb_close(kvdb);
     err = hse_kvdb_drop(mtf_kvdb_home);
     ASSERT_EQ(0, hse_err_to_errno(err));
 }

@@ -9,4 +9,10 @@ test_support_sources = files(
 
 # For single tests, because the linker replaces functions
 io_fault_sources = files('io_fault.c')
-io_fault_link_args = ['-Wl,--wrap=io_uring_submit', '-Wl,--wrap=fdatasync']
+io_fault_link_args = [
+    '-Wl,--wrap=io_uring_submit',
+    '-Wl,--wrap=io_uring_queue_init',
+    '-Wl,--wrap=fdatasync',
+    '-Wl,--wrap=fsync',
+    '-Wl,--wrap=pwritev64',
+]
