@@ -40,15 +40,23 @@ struct kvdb_ctxn {
 
 /**
  * struct kvdb_ctxn_bind - used to bind cursors and transactions
- * @b_ctxn:     pointer to originating transaction; invalid when null
- * @b_gen:      generation count; if mismatch, must update
- * @b_epoch:    incremented each time the transaction handle begins a transaction;
- *              if mismatch, the transaction that the cursor belongs to is over
+ * @b_ctxn:       pointer to originating transaction; null when that is over
+ * @b_gen:        generation count; if mismatch, must update
+ * @b_ref:        reference count: one for the active transaction, and one per cursor
+ * @b_view_seqno: view of the transaction and its cursors
+ * @b_ctxn_set:   where the view is registered once the transaction is over
+ * @b_link:       link into the list of such views
+ *
+ * Each transaction that has a cursor has a binding of its own, even if the handle has been
+ * used for other transactions before.
  */
 struct kvdb_ctxn_bind {
     struct kvdb_ctxn *b_ctxn;
     atomic_ulong b_gen;
-    atomic_ulong b_epoch;
+    atomic_int b_ref;
+    uint64_t b_view_seqno;
+    struct kvdb_ctxn_set *b_ctxn_set;
+    struct list_head b_link;
 };
 
 /* MTF_MOCK */
@@ -125,9 +133,21 @@ kvdb_ctxn_wal_cookie_get(struct kvdb_ctxn *handle);
 uintptr_t
 kvdb_ctxn_get_seqnoref(struct kvdb_ctxn *txn);
 
+/**
+ * kvdb_ctxn_cursor_bind() - bind a cursor to an active transaction
+ * @txn:    transaction
+ * @bind:   (output) binding, to be released by kvdb_ctxn_cursor_unbind()
+ *
+ * The binding outlives the transaction, and so does the view for as long as there is a binding:
+ * compaction keeps what is visible in it.
+ */
 /* MTF_MOCK */
-struct kvdb_ctxn_bind *
-kvdb_ctxn_cursor_bind(struct kvdb_ctxn *txn);
+merr_t
+kvdb_ctxn_cursor_bind(struct kvdb_ctxn *txn, struct kvdb_ctxn_bind **bind);
+
+/* MTF_MOCK */
+void
+kvdb_ctxn_cursor_unbind(struct kvdb_ctxn_bind *bind);
 
 /* -- list of allocated transactions -- */
 /* MTF_MOCK */
@@ -137,6 +157,15 @@ kvdb_ctxn_set_create(struct kvdb_ctxn_set **handle_out, uint64_t txn_timeout, ui
 /* MTF_MOCK */
 void
 kvdb_ctxn_set_wait_commits(struct kvdb_ctxn_set *handle, uint64_t head);
+
+/**
+ * kvdb_ctxn_set_horizon() - lowest view of the cursors whose transactions are over
+ *
+ * Return: UINT64_MAX if there are none.
+ */
+/* MTF_MOCK */
+uint64_t
+kvdb_ctxn_set_horizon(struct kvdb_ctxn_set *handle);
 
 /* MTF_MOCK */
 void

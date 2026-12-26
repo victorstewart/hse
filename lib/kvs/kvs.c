@@ -356,8 +356,13 @@ kvs_get(
     if (ctxn)
         kvdb_ctxn_unlock(ctxn);
 
-    if (!err && *res == NOT_FOUND)
-        err = cn_get(cn, kt, seqno, res, vbuf);
+    if (!err && *res == NOT_FOUND) {
+        /* Without a transaction the view isn't registered, thus cn may have discarded what is
+         * visible in it in favor of a newer value. Then that one is the result, as if the get had
+         * been issued a bit later. Everything in cn is committed.
+         */
+        err = cn_get(cn, kt, ctxn ? seqno : UINT64_MAX, res, vbuf);
+    }
 
     perfc_lat_record(pkvsl_pc, PERFC_LT_PKVSL_KVS_GET, tstart);
 

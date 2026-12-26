@@ -41,12 +41,21 @@ struct kc_filter {
     size_t kcf_maxklen;
 };
 
+/**
+ * struct hse_kvs_cursor -
+ * @kc_bind:     binding to the active transaction, if any
+ * @kc_gen:      generation of @kc_bind when the cursor was updated last
+ * @kc_txn_view: binding that keeps the view of the cursor's transaction registered, even after
+ *               that is over
+ * @kc_seq:      view
+ * @kc_on_list:  true if the cursor registered a view of its own
+ */
 struct hse_kvs_cursor {
     struct perfc_set *kc_pkvsl_pc;
     struct kvdb_kvs *kc_kvs;
     struct kvdb_ctxn_bind *kc_bind;
+    struct kvdb_ctxn_bind *kc_txn_view;
     uint64_t kc_gen;
-    uint64_t kc_epoch;
     uint64_t kc_seq;
     uint64_t kc_create_time;
     volatile bool kc_on_list;

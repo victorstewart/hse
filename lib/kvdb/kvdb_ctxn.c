@@ -71,6 +71,9 @@ struct kvdb_ctxn_set_impl {
     atomic_int               ktn_reading;
     bool                     ktn_queued;
 
+    struct mutex             ktn_bind_mutex;
+    struct list_head         ktn_bind_list;
+
     struct cds_list_head     ktn_alloc_list HSE_ALIGNED(CAA_CACHE_LINE_SIZE);
 };
 
@@ -101,16 +104,29 @@ kvdb_ctxn_unlock_impl(struct kvdb_ctxn_impl *ctxn)
     mutex_unlock(&ctxn->ctxn_lock);
 }
 
-static inline void
-kvdb_ctxn_bind_invalidate(struct kvdb_ctxn_bind *bind)
+/* Unbind the cursors of the transaction, because it is over. This must happen before its view gets
+ * removed from the viewset, such that the view stays registered as long as there are cursors.
+ */
+static void
+kvdb_ctxn_bind_cancel(struct kvdb_ctxn_impl *ctxn)
 {
-    atomic_inc(&bind->b_gen);
-}
+    struct kvdb_ctxn_bind *bind = ctxn->ctxn_bind;
 
-static inline void
-kvdb_ctxn_bind_cancel(struct kvdb_ctxn_bind *bind)
-{
-    bind->b_ctxn = 0;
+    if (!bind)
+        return;
+
+    if (atomic_read(&bind->b_ref) > 1) {
+        struct kvdb_ctxn_set_impl *ktn = kvdb_ctxn_set_h2r(bind->b_ctxn_set);
+
+        mutex_lock(&ktn->ktn_bind_mutex);
+        list_add_tail(&bind->b_link, &ktn->ktn_bind_list);
+        mutex_unlock(&ktn->ktn_bind_mutex);
+    }
+
+    bind->b_ctxn = NULL;
+    ctxn->ctxn_bind = NULL;
+
+    kvdb_ctxn_cursor_unbind(bind);
 }
 
 static void
@@ -347,8 +363,6 @@ kvdb_ctxn_begin(struct kvdb_ctxn *handle)
     ctxn->ctxn_begin_ts = get_time_ns();
     ctxn->ctxn_can_insert = 0;
     ctxn->ctxn_seqref = HSE_SQNREF_UNDEFINED;
-    atomic_inc(&ctxn->ctxn_bind.b_epoch);
-    ctxn->ctxn_bind.b_ctxn = &ctxn->ctxn_inner_handle;
     ctxn->ctxn_expired = false;
 
     err = viewset_insert(
@@ -393,7 +407,7 @@ kvdb_ctxn_deactivate(struct kvdb_ctxn_impl *ctxn)
 static void
 kvdb_ctxn_abort_inner(struct kvdb_ctxn_impl *ctxn)
 {
-    kvdb_ctxn_bind_cancel(&ctxn->ctxn_bind);
+    kvdb_ctxn_bind_cancel(ctxn);
 
     if (ctxn->ctxn_can_insert) {
         uintptr_t *priv = (uintptr_t *)ctxn->ctxn_seqref;
@@ -466,7 +480,6 @@ kvdb_ctxn_commit(struct kvdb_ctxn *handle)
     struct kvdb_ctxn_locks *locks;
     struct kvdb_ctxn_set_impl *kcs;
     struct kvdb_ctxn_impl *ctxn = kvdb_ctxn_h2r(handle);
-    struct kvdb_ctxn_bind *bind = &ctxn->ctxn_bind;
 
     err = kvdb_ctxn_trylock_impl(ctxn);
     if (err)
@@ -480,7 +493,7 @@ kvdb_ctxn_commit(struct kvdb_ctxn *handle)
      * care of that.
      */
     if (!ctxn->ctxn_can_insert) {
-        kvdb_ctxn_bind_cancel(bind);
+        kvdb_ctxn_bind_cancel(ctxn);
 
         ctxn->ctxn_seqref = HSE_ORDNL_TO_SQNREF(ctxn->ctxn_view_seqno);
         kvdb_ctxn_deactivate(ctxn);
@@ -590,7 +603,7 @@ kvdb_ctxn_commit(struct kvdb_ctxn *handle)
     if (locks)
         kvdb_ctxn_locks_destroy(locks);
 
-    kvdb_ctxn_bind_cancel(bind);
+    kvdb_ctxn_bind_cancel(ctxn);
 
     err = wal_txn_commit(
         ctxn->ctxn_wal, ctxn->ctxn_view_seqno, commit_sn, head, ctxn->ctxn_wal_cookie);
@@ -704,6 +717,8 @@ kvdb_ctxn_set_create(
     mutex_init(&ktn->ktn_list_mutex);
     CDS_INIT_LIST_HEAD(&ktn->ktn_alloc_list);
     INIT_LIST_HEAD(&ktn->ktn_pending);
+    mutex_init(&ktn->ktn_bind_mutex);
+    INIT_LIST_HEAD(&ktn->ktn_bind_list);
 
     *handle_out = &ktn->ktn_handle;
 
@@ -737,6 +752,9 @@ kvdb_ctxn_set_destroy(struct kvdb_ctxn_set *handle)
     list_for_each_entry_safe(ctxn, next, &ktn->ktn_pending, ctxn_free_link)
         kvdb_ctxn_free(&ctxn->ctxn_inner_handle);
 
+    assert(list_empty(&ktn->ktn_bind_list));
+
+    mutex_destroy(&ktn->ktn_bind_mutex);
     mutex_destroy(&ktn->ktn_list_mutex);
 
     free(ktn);
@@ -759,12 +777,73 @@ kvdb_ctxn_set_tseqno_init(struct kvdb_ctxn_set *handle, uint64_t kvdb_seqno)
     atomic_set(&kcs->ktn_tseqno_tail, kvdb_seqno);
 }
 
-struct kvdb_ctxn_bind *
-kvdb_ctxn_cursor_bind(struct kvdb_ctxn *handle)
+merr_t
+kvdb_ctxn_cursor_bind(struct kvdb_ctxn *handle, struct kvdb_ctxn_bind **bindp)
 {
     struct kvdb_ctxn_impl *ctxn = kvdb_ctxn_h2r(handle);
+    struct kvdb_ctxn_bind *bind;
+    merr_t err;
 
-    return &ctxn->ctxn_bind;
+    err = kvdb_ctxn_trylock_impl(ctxn);
+    if (ev(err))
+        return err;
+
+    bind = ctxn->ctxn_bind;
+    if (!bind) {
+        bind = malloc(sizeof(*bind));
+        if (ev(!bind)) {
+            kvdb_ctxn_unlock_impl(ctxn);
+            return merr(ENOMEM);
+        }
+
+        bind->b_ctxn = handle;
+        atomic_set(&bind->b_gen, 0);
+        atomic_set(&bind->b_ref, 1);
+        bind->b_view_seqno = ctxn->ctxn_view_seqno;
+        bind->b_ctxn_set = ctxn->ctxn_kvdb_ctxn_set;
+        INIT_LIST_HEAD(&bind->b_link);
+
+        ctxn->ctxn_bind = bind;
+    }
+
+    atomic_inc(&bind->b_ref);
+    kvdb_ctxn_unlock_impl(ctxn);
+
+    *bindp = bind;
+
+    return 0;
+}
+
+void
+kvdb_ctxn_cursor_unbind(struct kvdb_ctxn_bind *bind)
+{
+    if (atomic_dec_return(&bind->b_ref) > 0)
+        return;
+
+    if (!list_empty(&bind->b_link)) {
+        struct kvdb_ctxn_set_impl *ktn = kvdb_ctxn_set_h2r(bind->b_ctxn_set);
+
+        mutex_lock(&ktn->ktn_bind_mutex);
+        list_del(&bind->b_link);
+        mutex_unlock(&ktn->ktn_bind_mutex);
+    }
+
+    free(bind);
+}
+
+uint64_t
+kvdb_ctxn_set_horizon(struct kvdb_ctxn_set *handle)
+{
+    struct kvdb_ctxn_set_impl *ktn = kvdb_ctxn_set_h2r(handle);
+    uint64_t horizon = UINT64_MAX;
+    struct kvdb_ctxn_bind *bind;
+
+    mutex_lock(&ktn->ktn_bind_mutex);
+    list_for_each_entry(bind, &ktn->ktn_bind_list, b_link)
+        horizon = min_t(uint64_t, horizon, bind->b_view_seqno);
+    mutex_unlock(&ktn->ktn_bind_mutex);
+
+    return horizon;
 }
 
 merr_t
@@ -835,8 +914,8 @@ kvdb_ctxn_trylock_write(
             goto errout;
     }
 
-    if (ctxn->ctxn_bind.b_ctxn)
-        kvdb_ctxn_bind_invalidate(&ctxn->ctxn_bind);
+    if (ctxn->ctxn_bind)
+        atomic_inc(&ctxn->ctxn_bind->b_gen);
 
     *view_seqno = ctxn->ctxn_view_seqno;
     *seqref = ctxn->ctxn_seqref;

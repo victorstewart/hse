@@ -342,6 +342,7 @@ viewset_insert(struct viewset *handle, uint64_t *viewp, uint64_t *tseqnop, void 
     struct viewset_bkt *bkt;
     bool changed;
     uint cpu, node;
+    int tries = VIEWSET_BKT_MAX;
 
     cpu = hse_getcpu(&node);
 
@@ -354,16 +355,26 @@ viewset_insert(struct viewset *handle, uint64_t *viewp, uint64_t *tseqnop, void 
     else
         bkt -= ((cpu / 2) % (VIEWSET_BKT_MAX / 2)) + 1;
 
-    atomic_inc_acq(&bkt->vsb_active);
+    while (1) {
+        atomic_inc_acq(&bkt->vsb_active);
 
-    tree = bkt->vsb_tree;
+        tree = bkt->vsb_tree;
 
-    treelock_lock(tree);
-    entry = viewset_entry_alloc(tree);
-    if (ev(!entry)) {
+        treelock_lock(tree);
+        entry = viewset_entry_alloc(tree);
+        if (HSE_LIKELY(entry))
+            break;
+
         treelock_unlock(tree);
         atomic_dec(&bkt->vsb_active);
-        return merr(ENOMEM);
+
+        /* Try the next bucket...
+         */
+        if (ev(--tries == 0))
+            return merr(ENOMEM);
+
+        if (++bkt == self->vs_bktv + VIEWSET_BKT_MAX)
+            bkt = self->vs_bktv;
     }
 
     changed = list_empty(&tree->vst_head);

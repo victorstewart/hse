@@ -942,6 +942,12 @@ hse_kvdb_txn_state_get(struct hse_kvdb *kvdb, struct hse_kvdb_txn *txn);
  * transactional cursor is a no-op and has no effect on the cursor's view.
  * Transactional cursors can only be used on transactional KVSs.
  *
+ * <b>Lifetime:</b>
+ *
+ * As long as a cursor exists, what is in its view keeps using storage, even if
+ * it has been deleted or overwritten since then. Thus destroy a cursor when it
+ * is not needed any more, or update its view from time to time.
+ *
  * <b>Cursor filters:</b>
  *
  * Parameters @p filter and @p filter_len can be used to iterate over the subset

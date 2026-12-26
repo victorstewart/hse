@@ -117,7 +117,8 @@ MTF_DEFINE_UTEST(viewset_test, t_viewset_insert)
         "...\ninsert %5u with view %5lu --> viewset_horizon %lu\n", inserted - 1,
         views[inserted - 1], viewset_horizon(vs));
 
-    ASSERT_LT(inserted, max_inserts);
+    /* All of the views can be used, though they are spread by cpu. */
+    ASSERT_EQ(inserted, HSE_VIEWSET_ELTS_MAX);
 
     for (int i = 0; i < inserted; i++) {
         uint32_t min_changed;

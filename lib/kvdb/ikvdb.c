@@ -2366,8 +2366,9 @@ ikvdb_kvs_pfx_probe(
     struct kvs_buf *vbuf)
 {
     struct kvdb_kvs *kk = (struct kvdb_kvs *)handle;
-    struct ikvdb_impl *p;
-    uint64_t view_seqno;
+    uint64_t view_seqno = 0;
+    void *cookie = NULL;
+    merr_t err;
 
     if (ev(!handle))
         return merr(EINVAL);
@@ -2375,21 +2376,31 @@ ikvdb_kvs_pfx_probe(
     if (ev(!is_read_allowed(kk->kk_ikvs, txn)))
         return merr(EINVAL);
 
-    p = kk->kk_parent;
+    /* No need to register a view or to wait for ongoing commits for a transaction, because it has
+     * done that at its beginning.
+     */
+    if (!txn) {
+        uint64_t tseqno;
 
-    if (txn) {
-        /*
-         * No need to wait for ongoing commits. A transaction waited when its view was
-         * being established i.e. at the time of transaction begin.
+        /* Register the view such that compaction keeps what is visible in it.
          */
-        view_seqno = 0;
-    } else {
-        /* Establish our view before waiting on ongoing commits. */
-        view_seqno = atomic_read(&p->ikdb_seqno);
-        kvdb_ctxn_set_wait_commits(p->ikdb_ctxn_set, 0);
+        err = viewset_insert(kk->kk_viewset, &view_seqno, &tseqno, &cookie);
+        if (ev(err))
+            return err;
+
+        kvdb_ctxn_set_wait_commits(kk->kk_parent->ikdb_ctxn_set, tseqno);
     }
 
-    return kvs_pfx_probe(kk->kk_ikvs, txn, kt, view_seqno, res, kbuf, vbuf);
+    err = kvs_pfx_probe(kk->kk_ikvs, txn, kt, view_seqno, res, kbuf, vbuf);
+
+    if (cookie) {
+        uint64_t minview;
+        uint32_t minchg;
+
+        viewset_remove(kk->kk_viewset, cookie, &minchg, &minview);
+    }
+
+    return err;
 }
 
 merr_t
@@ -2630,11 +2641,20 @@ ikvdb_kvs_prefix_delete(
  * just as puts and dels after create are invisible until an update.
  */
 
+/* A cursor's view stays registered until the cursor gets another one or is destroyed. Otherwise
+ * compaction could discard what the cursor has yet to read, because the cursor acquires the kvsets
+ * of a leaf node only when it gets there.
+ */
 static void
 cursor_view_release(struct hse_kvs_cursor *cursor)
 {
     uint64_t minview;
     uint32_t minchg;
+
+    if (cursor->kc_txn_view) {
+        kvdb_ctxn_cursor_unbind(cursor->kc_txn_view);
+        cursor->kc_txn_view = NULL;
+    }
 
     if (!cursor->kc_on_list)
         return;
@@ -2721,12 +2741,17 @@ ikvdb_kvs_cursor_create(
     cur->kc_kvs = kk;
     cur->kc_gen = 0;
     cur->kc_bind = NULL;
+    cur->kc_txn_view = NULL;
+    cur->kc_on_list = false;
+
     if (ctxn) {
-        cur->kc_bind = kvdb_ctxn_cursor_bind(ctxn);
-        cur->kc_epoch = atomic_read(&cur->kc_bind->b_epoch);
+        err = kvdb_ctxn_cursor_bind(ctxn, &cur->kc_txn_view);
+        if (ev(err))
+            goto out;
+
+        cur->kc_bind = cur->kc_txn_view;
     }
 
-    /* Temporarily lock a view until this cursor gets refs on cn kvsets. */
     err = cursor_view_acquire(cur, &tseqno);
     if (ev(err))
         goto out;
@@ -2736,8 +2761,6 @@ ikvdb_kvs_cursor_create(
     perfc_lat_record(pkvsl_pc, PERFC_LT_PKVSL_KVS_CURSOR_INIT, ts);
     if (ev(err))
         goto out;
-
-    cursor_view_release(cur); /* release the view that was locked */
 
     /* After acquiring a view, non-txn cursors must wait for ongoing commits
      * to finish to ensure they never see partial txns.  This is not necessary
@@ -2777,11 +2800,9 @@ ikvdb_kvs_cursor_update_view(struct hse_kvs_cursor *cur, unsigned int flags)
     if (cur->kc_bind)
         return 0;
 
+    cursor_view_release(cur);
     cur->kc_seq = HSE_SQNREF_UNDEFINED;
 
-    /* Temporarily reserve seqno until this cursor gets refs on
-     * cn kvsets.
-     */
     err = cursor_view_acquire(cur, &tseqno);
     if (ev(err))
         return err;
@@ -2789,8 +2810,6 @@ ikvdb_kvs_cursor_update_view(struct hse_kvs_cursor *cur, unsigned int flags)
     cur->kc_err = kvs_cursor_update(cur, NULL, cur->kc_seq);
     if (ev(cur->kc_err))
         goto out;
-
-    cursor_view_release(cur);
 
     /* After acquiring a view, non-txn cursors must wait for ongoing commits
      * to finish to ensure they never see partial txns.
@@ -2812,10 +2831,8 @@ cursor_refresh(struct hse_kvs_cursor *cur)
     merr_t err = 0;
     int up = 0;
 
-    if (!bind->b_ctxn || atomic_read(&bind->b_epoch) != cur->kc_epoch) {
-        /* canceled: txn was committed or aborted since last look, and
-         * its handle may already be in use for the next one
-         */
+    if (!bind->b_ctxn) {
+        /* canceled: txn was committed or aborted since last look */
         cur->kc_gen = -1;
         cur->kc_bind = NULL;
         ++up;
@@ -2971,6 +2988,7 @@ ikvdb_kvs_cursor_destroy(struct hse_kvs_cursor *cur)
 
     perfc_dec(&kvdb_metrics_pc, PERFC_BA_KVDBMETRICS_CURCNT);
 
+    cursor_view_release(cur);
     kvs_cursor_free(cur);
 
     perfc_lat_record(pkvsl_pc, PERFC_LT_PKVSL_KVS_CURSOR_DESTROY, tstart);
@@ -3020,12 +3038,17 @@ ikvdb_horizon(struct ikvdb *handle)
 {
     struct ikvdb_impl *self = ikvdb_h2r(handle);
     uint64_t horizon;
-    uint64_t b, c;
+    uint64_t b, c, d;
 
     b = viewset_horizon(self->ikdb_cur_viewset);
     c = viewset_horizon(self->ikdb_txn_viewset);
 
-    horizon = min_t(uint64_t, b, c);
+    /* The view of a transaction that has cursors moves from the viewset to here when it is over.
+     * Hence this must come last.
+     */
+    d = kvdb_ctxn_set_horizon(self->ikdb_ctxn_set);
+
+    horizon = min_t(uint64_t, min_t(uint64_t, b, c), d);
 
     if (HSE_UNLIKELY(perfc_ison(&kvdb_metrics_pc, PERFC_BA_KVDBMETRICS_SEQNO))) {
         uint64_t a;
