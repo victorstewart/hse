@@ -95,6 +95,11 @@ components = {
         #         meson.current_source_dir() / 'cn/mblock_images',
         #     ],
         # },
+        'wbt_seek_test': {
+            'dependencies': [
+                hse_test_support_dep,
+            ],
+        },
         'wbt_test': {
             'dependencies': [
                 hse_test_support_dep,

@@ -485,15 +485,14 @@ wbti_seek_rev(struct wbti *self, struct kvs_ktuple *kt)
     /* Exploit the fact that kt->kt_data is padded with 0xff if this is a
      * cursor create.
      */
-    kt_data = kt->kt_data;
-    kt_len = abs(kt->kt_len);
-    if (create)
-        kt_len = HSE_KVS_KEY_LEN_MAX;
-
-    node_num = wbtr_seek_page(self->base, wbd, kt_data, kt_len, 0);
+    node_num = wbtr_seek_page(
+        self->base, wbd, kt->kt_data, create ? HSE_KVS_KEY_LEN_MAX : abs(kt->kt_len), 0);
     dbg_nrepeat = 0;
 
 repeat:
+    kt_data = kt->kt_data;
+    kt_len = create ? HSE_KVS_KEY_LEN_MAX : abs(kt->kt_len);
+
     wbti_get_page(self, node_num);
 
     assert(0 <= node_num && node_num < wbd->wbd_n_pages);
@@ -513,10 +512,14 @@ repeat:
 
     if (abs(kt->kt_len) < node_pfx_len) {
         sfx_search = false;
+
+        /* If the key is a prefix of the node's prefix, then it is smaller than all keys of the
+         * node.
+         */
         if (create)
             self->lfe_idx = cmp ? lfe_eof : last + 1;
         else
-            self->lfe_idx = cmp < 0 ? lfe_eof : last + 1;
+            self->lfe_idx = cmp <= 0 ? lfe_eof : last + 1;
     } else {
         sfx_search = !cmp;
         self->lfe_idx = lfe_eof;
