@@ -3,6 +3,7 @@
  * SPDX-FileCopyrightText: Copyright 2021 Micron Technology, Inc.
  */
 
+#include <sched.h>
 #include <stdint.h>
 
 #include <hse/ikvdb/key_hash.h>
@@ -136,6 +137,113 @@ MTF_DEFINE_UTEST_PREPOST(kvdb_pfxlock_test, ptomb_after_put, mapi_pre, mapi_post
     ASSERT_EQ(0, err);
 
     kvdb_pfxlock_seqno_pub(kpl, 5, lock2);
+}
+
+/* Continue on the nth of the cpus. */
+static void
+run_on_cpu(const cpu_set_t *cpus, int n)
+{
+    n %= CPU_COUNT(cpus);
+
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, cpus) && n-- == 0) {
+            cpu_set_t one;
+
+            CPU_ZERO(&one);
+            CPU_SET(cpu, &one);
+            sched_setaffinity(0, sizeof(one), &one);
+            break;
+        }
+    }
+}
+
+/* An exclusive lock that can't be had must not cost the caller its shared lock. */
+MTF_DEFINE_UTEST_PREPOST(kvdb_pfxlock_test, failed_upgrade, mapi_pre, mapi_post)
+{
+    cpu_set_t cpus;
+
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(cpus), &cpus));
+
+    /* The cpu decides in which of the trees of the prefix a shared lock is. */
+    for (int i = 0; i < 16; i++) {
+        const uint64_t hash = xrand64_tls();
+        void *lock1 = NULL, *lock2 = NULL, *lock3 = NULL;
+        merr_t err;
+
+        err = kvdb_pfxlock_excl(kpl, hash, 1, &lock1); /* pdel 1 */
+        ASSERT_EQ(0, err);
+        kvdb_pfxlock_seqno_pub(kpl, 0, lock1); /* abort 1, there are locks in all trees now */
+
+        lock1 = NULL;
+        run_on_cpu(&cpus, i % 4);
+        err = kvdb_pfxlock_shared(kpl, hash, 2, &lock1); /* put 1 */
+        ASSERT_EQ(0, err);
+        run_on_cpu(&cpus, i / 4);
+        err = kvdb_pfxlock_shared(kpl, hash, 2, &lock2); /* put 2 */
+        ASSERT_EQ(0, err);
+
+        err = kvdb_pfxlock_excl(kpl, hash, 2, &lock1); /* pdel 1 */
+        ASSERT_EQ(ECANCELED, merr_errno(err));
+        kvdb_pfxlock_seqno_pub(kpl, 0, lock2); /* abort 2 */
+
+        /* Only the first one is left, and it is still there. */
+        err = kvdb_pfxlock_excl(kpl, hash, 3, &lock3); /* pdel 3 */
+        ASSERT_EQ(ECANCELED, merr_errno(err));
+
+        kvdb_pfxlock_seqno_pub(kpl, 0, lock1); /* abort 1 */
+
+        lock1 = NULL;
+        err = kvdb_pfxlock_shared(kpl, hash, 4, &lock1); /* put 1 */
+        ASSERT_EQ(0, err);
+        err = kvdb_pfxlock_excl(kpl, hash, 4, &lock3); /* pdel 3 */
+        ASSERT_EQ(ECANCELED, merr_errno(err));
+        kvdb_pfxlock_seqno_pub(kpl, 0, lock1); /* abort 1 */
+
+        err = kvdb_pfxlock_excl(kpl, hash, 4, &lock3); /* pdel 3 */
+        ASSERT_EQ(0, err);
+        kvdb_pfxlock_seqno_pub(kpl, 0, lock3); /* abort 3 */
+    }
+
+    ASSERT_EQ(0, sched_setaffinity(0, sizeof(cpus), &cpus));
+}
+
+/* An aborted prefix delete must not hide the commits before it. */
+MTF_DEFINE_UTEST_PREPOST(kvdb_pfxlock_test, abort_keeps_seqno, mapi_pre, mapi_post)
+{
+    const uint64_t hash = xrand64_tls();
+    void *lock = NULL;
+    merr_t err;
+
+    err = kvdb_pfxlock_excl(kpl, hash, 1, &lock); /* pdel 1 */
+    ASSERT_EQ(0, err);
+    kvdb_pfxlock_seqno_pub(kpl, 10, lock); /* commit 1 */
+
+    lock = NULL;
+    err = kvdb_pfxlock_excl(kpl, hash, 11, &lock); /* pdel 2 */
+    ASSERT_EQ(0, err);
+    kvdb_pfxlock_seqno_pub(kpl, 0, lock); /* abort 2 */
+
+    lock = NULL;
+    err = kvdb_pfxlock_shared(kpl, hash, 5, &lock); /* put 3 */
+    ASSERT_EQ(ECANCELED, merr_errno(err));
+    err = kvdb_pfxlock_excl(kpl, hash, 5, &lock); /* pdel 3 */
+    ASSERT_EQ(ECANCELED, merr_errno(err));
+
+    err = kvdb_pfxlock_shared(kpl, hash, 12, &lock); /* put 4 */
+    ASSERT_EQ(0, err);
+    kvdb_pfxlock_seqno_pub(kpl, 20, lock); /* commit 4 */
+
+    lock = NULL;
+    err = kvdb_pfxlock_excl(kpl, hash, 21, &lock); /* pdel 5 */
+    ASSERT_EQ(0, err);
+    kvdb_pfxlock_seqno_pub(kpl, 0, lock); /* abort 5 */
+
+    lock = NULL;
+    err = kvdb_pfxlock_excl(kpl, hash, 15, &lock); /* pdel 6 */
+    ASSERT_EQ(ECANCELED, merr_errno(err));
+    err = kvdb_pfxlock_excl(kpl, hash, 21, &lock); /* pdel 7 */
+    ASSERT_EQ(0, err);
+    kvdb_pfxlock_seqno_pub(kpl, 0, lock); /* abort 7 */
 }
 
 MTF_DEFINE_UTEST_PREPOST(kvdb_pfxlock_test, long_txn, mapi_pre, mapi_post)

@@ -379,7 +379,9 @@ errout:
         tree = pfxlock->kpl_tree + entry->kple_treeidx;
 
         mutex_lock(&tree->kplt_lock);
-        entry->kple_refcnt--;
+        /* The caller keeps the shared lock that it already had. */
+        if (entry != *cookie)
+            entry->kple_refcnt--;
         entry->kple_excl = false;
         mutex_unlock(&tree->kplt_lock);
     }
@@ -469,8 +471,12 @@ kvdb_pfxlock_seqno_pub(struct kvdb_pfxlock *pfxlock, uint64_t end_seqno, void *c
             mutex_lock(&tree->kplt_lock);
             entry->kple_refcnt--;
             entry->kple_excl = false;
-            entry->kple_end_seqno = end_seqno;
-            entry->kple_end_seqno_excl = end_seqno;
+
+            /* end_seqno is 0 after an abort, which must not hide earlier commits. */
+            if (end_seqno > entry->kple_end_seqno)
+                entry->kple_end_seqno = end_seqno;
+            if (end_seqno > entry->kple_end_seqno_excl)
+                entry->kple_end_seqno_excl = end_seqno;
             mutex_unlock(&tree->kplt_lock);
         }
 
