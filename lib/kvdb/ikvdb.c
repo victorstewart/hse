@@ -2195,8 +2195,10 @@ ikvdb_close(struct ikvdb *handle)
     }
 
     /* c0sk can only be closed after all c0s. This ensures that there are
-     * no references to c0sk at this point.
+     * no references to c0sk at this point.  The transactions that are still open get
+     * aborted below, which adds records to the WAL.
      */
+    wal_c0sk_detach(self->ikdb_wal);
     if (self->ikdb_c0sk) {
         err = c0sk_close(self->ikdb_c0sk);
         if (ev(err))

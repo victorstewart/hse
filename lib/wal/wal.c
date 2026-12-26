@@ -78,7 +78,8 @@ struct wal {
     uint32_t   buf_flags;
     struct kvdb_health *health;
     struct ikvdb *ikvdb;
-    struct c0sk *c0sk;
+    struct c0sk *c0sk; /* NULL after wal_c0sk_detach() */
+    uint64_t   c0sk_gen;
     struct wal_iocb wiocb;
 };
 
@@ -506,6 +507,19 @@ wal_cond_sync(struct wal *wal, uint64_t gen)
  * WAL data plane
  */
 
+static HSE_ALWAYS_INLINE uint64_t
+wal_c0sk_gen(const struct wal *wal)
+{
+    return HSE_LIKELY(wal->c0sk) ? c0sk_gen_current(wal->c0sk) : wal->c0sk_gen;
+}
+
+static void
+wal_c0sk_flush(struct wal *wal, uint64_t gen)
+{
+    if (wal->c0sk)
+        c0sk_flush_gen(wal->c0sk, gen);
+}
+
 /* Get space for a record, and wait for it if necessary. */
 static HSE_ALWAYS_INLINE merr_t
 wal_rec_alloc(
@@ -517,7 +531,7 @@ wal_rec_alloc(
     void **rec)
 {
     while (HSE_UNLIKELY(!(*rec = wal_bufset_alloc(wal->wbs, len, offset, wbidx, cookie)))) {
-        const uint64_t gen = c0sk_gen_current(wal->c0sk);
+        const uint64_t gen = wal_c0sk_gen(wal);
         merr_t err;
 
         /* Nothing frees the space after an error. */
@@ -531,13 +545,17 @@ wal_rec_alloc(
         if (ev(err))
             return err;
 
+        /* Nor after the last ingest. */
+        if (ev(!wal->c0sk))
+            return merr(ESHUTDOWN);
+
         /* The records can be small, for instance those of transactions, or belong to
          * transactions that were aborted.  Do not wait for c0 to fill up in this case.
          * If the current gen is not the culprit, then an older one is, and its ingest
          * has already begun.
          */
         if (wal_bufset_gen_isfull(wal->wbs, *cookie, gen))
-            c0sk_flush_gen(wal->c0sk, gen);
+            wal_c0sk_flush(wal, gen);
 
         usleep((xrand64_tls() % 256) + 128);
     }
@@ -691,7 +709,7 @@ wal_txn(
         return err;
 
     rid = atomic_inc_return(&wal->wal_rid);
-    gen = c0sk_gen_current(wal->c0sk);
+    gen = wal_c0sk_gen(wal);
     wal_rechdr_pack(rtype, rid, rlen, gen, rec);
 
     wal_txn_rec_pack(txid, seqno, cid, rec);
@@ -700,7 +718,7 @@ wal_txn(
     wal_txn_rechdr_finish(rec, rlen, offset);
 
     if (ev(full))
-        c0sk_flush_gen(wal->c0sk, gen);
+        wal_c0sk_flush(wal, gen);
 
     return 0;
 }
@@ -741,7 +759,7 @@ wal_op_finish(struct wal *wal, struct wal_record *rec, uint64_t seqno, uint64_t 
             else
                 rec->offset = WAL_ROFF_UNRECOV_ERR;
 
-            gen = gen ?: c0sk_gen_current(wal->c0sk);
+            gen = gen ?: wal_c0sk_gen(wal);
         }
 
         assert(gen);
@@ -749,7 +767,7 @@ wal_op_finish(struct wal *wal, struct wal_record *rec, uint64_t seqno, uint64_t 
         wal_rec_finish(rec, seqno, gen);
 
         if (ev(full))
-            c0sk_flush_gen(wal->c0sk, gen);
+            wal_c0sk_flush(wal, gen);
     }
 }
 
@@ -962,6 +980,16 @@ errout:
     wal_close(wal);
 
     return err;
+}
+
+void
+wal_c0sk_detach(struct wal *wal)
+{
+    if (!wal || !wal->c0sk)
+        return;
+
+    wal->c0sk_gen = c0sk_gen_current(wal->c0sk);
+    wal->c0sk = NULL;
 }
 
 void

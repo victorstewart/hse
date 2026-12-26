@@ -334,4 +334,62 @@ MTF_DEFINE_UTEST(multi_kvdb_test, missing_generations)
     ASSERT_EQ(0, hse_err_to_errno(db_destroy(db)));
 }
 
+/* Closing a KVDB aborts the transactions that are still open.  That adds records to the WAL when
+ * c0 is gone.  Neither they nor their generation must have an effect after the next open.
+ */
+MTF_DEFINE_UTEST(multi_kvdb_test, close_with_open_txns)
+{
+    const char *paramv[] = { "transactions.enabled=true" };
+    struct db *db = dbv;
+    uint64_t last = 0;
+
+    c0kvs_reinit(0, HSE_C0_CHEAP_SZ_MIN);
+    gen = 1;
+
+    ASSERT_EQ(0, hse_err_to_errno(db_create(db, "a")));
+    ASSERT_EQ(0, hse_err_to_errno(hse_kvdb_kvs_create(db->kvdb, "txn", 0, NULL)));
+
+    for (int i = 0; i < 4; i++) {
+        struct hse_kvdb_txn *txnv[20];
+        struct hse_kvs *kvs;
+        struct c0sk *c0sk;
+        uint64_t now;
+
+        ASSERT_EQ(0, hse_err_to_errno(hse_kvdb_kvs_open(db->kvdb, "txn", 1, paramv, &kvs)));
+
+        /* A few more each time, not some number that was found in freed memory */
+        ikvdb_get_c0sk((struct ikvdb *)db->kvdb, &c0sk);
+        now = c0sk_gen_current(c0sk);
+        ASSERT_GE(now, last);
+        ASSERT_LE(now, last + 20);
+        last = now;
+
+        for (int j = 0; j < NELEM(txnv); j++) {
+            char key[16], buf[16];
+            hse_err_t err;
+            bool found;
+            size_t len;
+
+            snprintf(key, sizeof(key), "key%d", j);
+            txnv[j] = hse_kvdb_txn_alloc(db->kvdb);
+            ASSERT_NE(NULL, txnv[j]);
+            ASSERT_EQ(0, hse_err_to_errno(hse_kvdb_txn_begin(db->kvdb, txnv[j])));
+
+            err = hse_kvs_get(kvs, 0, txnv[j], key, strlen(key), &found, buf, sizeof(buf), &len);
+            ASSERT_EQ(0, hse_err_to_errno(err));
+            ASSERT_FALSE(found);
+
+            err = hse_kvs_put(kvs, 0, txnv[j], key, strlen(key), "v", 1);
+            ASSERT_EQ(0, hse_err_to_errno(err));
+        }
+
+        ASSERT_EQ(0, hse_err_to_errno(db_write(db, 1 + i, i % 2)));
+        ASSERT_EQ(0, hse_err_to_errno(db_close(db)));
+        ASSERT_EQ(0, hse_err_to_errno(db_open(db)));
+        ASSERT_EQ(0, db_check(db));
+    }
+
+    ASSERT_EQ(0, hse_err_to_errno(db_destroy(db)));
+}
+
 MTF_END_UTEST_COLLECTION(multi_kvdb_test)

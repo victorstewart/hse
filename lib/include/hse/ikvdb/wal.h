@@ -65,6 +65,17 @@ wal_open(
     struct kvdb_health *health,
     struct wal **wal_out);
 
+/**
+ * wal_c0sk_detach() - do not use c0sk any more
+ * @wal: WAL, or NULL
+ *
+ * Call this before c0sk is closed, and when nobody else uses the WAL.  Transactions can
+ * still be aborted then.
+ */
+/* MTF_MOCK */
+void
+wal_c0sk_detach(struct wal *wal);
+
 /* MTF_MOCK */
 void
 wal_close(struct wal *wal);
