@@ -47,7 +47,7 @@ cn_tree_kvset_refs(struct cn_tree_node *node, struct cn_level_cursor *lcur)
 }
 
 struct kv {
-    struct cn_kv_item item;
+    struct cn_level_cursor lcur; /* cn_tree_cursor_read() looks for the level around the item */
     char kdata[32];
     uint klen;
     enum kmd_vtype vtype;
@@ -69,6 +69,7 @@ kv_add(struct kv *kv, const char *keystr, uint64_t seqno, enum kmd_vtype vtype)
     kv->klen = strlen(keystr);
     kv->vtype = vtype;
     kv->seqno = seqno;
+    kv->lcur.cnlc_level = 0;
     kv->next = NULL;
 
     if (!curr) {
@@ -94,13 +95,13 @@ _bin_heap_pop(struct bin_heap *bh, void **item)
     if (!curr)
         return false; /* eof */
 
-    key2kobj(&curr->item.kobj, curr->kdata, curr->klen);
-    curr->item.vctx.kmd = curr;
-    curr->item.vctx.next = 0;
-    curr->item.vctx.nvals = 1;
-    curr->item.src = &dummy_kviter.kvi_es;
+    key2kobj(&curr->lcur.cnlc_item.kobj, curr->kdata, curr->klen);
+    curr->lcur.cnlc_item.vctx.kmd = curr;
+    curr->lcur.cnlc_item.vctx.next = 0;
+    curr->lcur.cnlc_item.vctx.nvals = 1;
+    curr->lcur.cnlc_item.src = &dummy_kviter.kvi_es;
 
-    *item = &curr->item;
+    *item = &curr->lcur.cnlc_item;
     curr = curr->next;
 
     return true;
@@ -112,15 +113,15 @@ _bin_heap_peek(struct bin_heap *bh, void **item)
     if (!curr)
         return false; /* eof */
 
-    memset(&curr->item, 0x00, sizeof(curr->item));
-    key2kobj(&curr->item.kobj, curr->kdata, curr->klen);
-    curr->item.vctx.kmd = curr;
-    curr->item.vctx.next = 0;
-    curr->item.vctx.nvals = 1;
-    curr->item.src = &dummy_kviter.kvi_es;
-    curr->item.vctx.is_ptomb = (curr->vtype == VTYPE_PTOMB);
+    memset(&curr->lcur.cnlc_item, 0x00, sizeof(curr->lcur.cnlc_item));
+    key2kobj(&curr->lcur.cnlc_item.kobj, curr->kdata, curr->klen);
+    curr->lcur.cnlc_item.vctx.kmd = curr;
+    curr->lcur.cnlc_item.vctx.next = 0;
+    curr->lcur.cnlc_item.vctx.nvals = 1;
+    curr->lcur.cnlc_item.src = &dummy_kviter.kvi_es;
+    curr->lcur.cnlc_item.vctx.is_ptomb = (curr->vtype == VTYPE_PTOMB);
 
-    *item = &curr->item;
+    *item = &curr->lcur.cnlc_item;
     return true;
 }
 
