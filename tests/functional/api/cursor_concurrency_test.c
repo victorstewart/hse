@@ -8,7 +8,8 @@
  * There is a fixed number of tokens.  Each one is the value of exactly one key, and moves from one
  * key to another in a transaction that deletes the old key and puts the new one.  Thus a cursor
  * that returns a deleted key, misses a key, or mixes two views, does not find each token exactly
- * once.  In addition, within a transaction a cursor and the lookups have to agree about each key.
+ * once.  In addition, a scan has to find what its thread has committed before, and within a
+ * transaction a cursor and the lookups have to agree about each key.
  */
 
 #include <errno.h>
@@ -139,10 +140,10 @@ report(const char *fmt, int a, int b, hse_err_t err)
 }
 
 /* Scan, and check that each token is there once, or no more than once if only one group is
- * scanned.
+ * scanned.  The tokens of @m, if given, must be where it has put them.
  */
 static void
-scan(struct hse_kvdb_txn *txn, unsigned int *seed)
+scan(struct hse_kvdb_txn *txn, unsigned int *seed, const struct mover *m)
 {
     const int group = rand_r(seed) % 3 ? ALL : (int)(rand_r(seed) % GROUPC);
     const bool reverse = rand_r(seed) % 2;
@@ -222,6 +223,13 @@ scan(struct hse_kvdb_txn *txn, unsigned int *seed)
     if (err)
         report("cannot destroy a cursor of group %d, reverse %d", group, reverse, err);
 
+    for (int t = 0; m && t < m->cnt; t++) {
+        const int key = m->keyv[m->first + t], found = where[m->first + t];
+
+        if (found != (key >= first && key < end ? key : -1))
+            report("a token that was put at key %d is at key %d", key, found, 0);
+    }
+
     /* Without a transaction, a lookup has a later view than the cursor. */
     for (int i = first; txn && i < end; i++) {
         struct token token = { 0 };
@@ -263,6 +271,10 @@ writer_main(void *arg)
             if (!err) {
                 memcpy(m->keyv, keyv, sizeof(keyv));
                 atomic_fetch_add(&movec, cnt);
+
+                /* Whoever comes after the commit has to see it. */
+                if (rand_r(&m->seed) % 8 == 0)
+                    scan(NULL, &m->seed, m);
             }
         } else {
             hse_kvdb_txn_abort(kvdb, txn);
@@ -315,14 +327,14 @@ reader_main(void *arg)
         int keyv[TOKENC];
         hse_err_t err;
 
-        scan(NULL, &seed);
+        scan(NULL, &seed, NULL);
 
         err = hse_kvdb_txn_begin(kvdb, txn);
         if (err) {
             report("reader %d cannot begin, %d", (uintptr_t)arg, 0, err);
             break;
         }
-        scan(txn, &seed);
+        scan(txn, &seed, NULL);
 
         /* Each scan must include the transaction's own changes up to then. */
         m.first = (rand_r(&seed) % WRITERS) * m.cnt;
@@ -330,7 +342,7 @@ reader_main(void *arg)
         for (int i = 0; i < 3; i++) {
             if (move(&m, txn, keyv, occupied, 1 + rand_r(&seed) % 4))
                 break; /* a conflict with a writer */
-            scan(txn, &seed);
+            scan(txn, &seed, NULL);
             if (rand_r(&seed) % 4 == 0)
                 usleep(rand_r(&seed) % 20000);
         }

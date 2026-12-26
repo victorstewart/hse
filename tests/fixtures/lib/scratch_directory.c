@@ -37,7 +37,7 @@ cleanup()
     /* We ignore SIGCHLD below, but atexit(3) handlers can still be called upon
      * a fork(2) for instance.
      */
-    if (process != getpid())
+    if (process != getpid() || !scratch_directory_copy)
         return;
 
     nftw(scratch_directory_copy, remove_cb, 1, FTW_DEPTH | FTW_MOUNT | FTW_PHYS);

@@ -603,7 +603,7 @@ param_default_stringify(
         break;
     case PARAM_TYPE_STRING:
         if (((char *)value)[0] == '\0') {
-            n = (int)strlcpy(buf, "null", buf_sz);
+            n = snprintf(buf, buf_sz, "null");
         } else {
             n = snprintf(buf, buf_sz, "\"%s\"", (char *)value);
         }

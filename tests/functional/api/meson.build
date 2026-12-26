@@ -46,6 +46,12 @@ tests = {
         ],
     },
     'prefix_delete_test': {},
+    'read_model_test': {
+        'include_directories': include_directories('../../../lib'),
+        'link_args': [
+            '-Wl,--wrap=sp3_work',
+        ],
+    },
     'transaction_api_test': {},
     'txn_cursor_test': {},
     'wal_full_test': {
