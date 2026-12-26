@@ -27,6 +27,7 @@ tests = {
             '-Wl,--wrap=viewset_insert',
         ],
     },
+    'large_value_test': {},
     'media_error_test': {
         'sources': syscall_fault_sources,
         'dependencies': [

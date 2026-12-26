@@ -1419,6 +1419,10 @@ kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *
     if (!copylen)
         goto done;
 
+    /* The copy below would read a large value from media page by page. */
+    if (!direct && copylen >= PAGE_SIZE)
+        vbr_willneed(src, vref->vb.vr_complen ? omlen : copylen);
+
     if (vref->vb.vr_complen) {
         uint outlen;
 

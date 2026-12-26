@@ -221,6 +221,17 @@ vbr_madvise(const struct vblock_desc *vbd, uint off, uint len, int advice)
     mblk_madvise_pages(vbd->vbd_mblkdesc, off / PAGE_SIZE, len / PAGE_SIZE, advice);
 }
 
+void
+vbr_willneed(const void *addr, size_t len)
+{
+    /* The kernel may cut a request at the readahead limit of the device. */
+    const size_t chunk = 128 * 1024;
+    const uintptr_t end = PAGE_ALIGN((uintptr_t)addr + len);
+
+    for (uintptr_t pos = (uintptr_t)addr & PAGE_MASK; pos < end; pos += chunk)
+        madvise((void *)pos, min_t(size_t, end - pos, chunk), MADV_WILLNEED);
+}
+
 /* off, len version */
 void *
 vbr_value(const struct vblock_desc *vbd, uint vboff, uint vlen)

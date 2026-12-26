@@ -74,6 +74,7 @@
 #include "route.h"
 #include "spill.h"
 #include "vblock_builder.h"
+#include "vblock_reader.h"
 #include "wbt_reader.h"
 
 static struct kmem_cache *cn_node_cache HSE_READ_MOSTLY;
@@ -1216,25 +1217,18 @@ cn_mget_first(struct cn_tree *tree, struct cn_mget *mg)
     return cn_mget_next(tree, mg);
 }
 
-/* Start to read a memory mapped range from media, and don't wait for it.  That
- * is only a hint, therefore errors don't matter.
- */
 static void
 cn_mget_willneed(const void *ptr, size_t len, uintptr_t *last)
 {
-    /* The kernel may cut a request at the readahead limit of the device. */
-    const size_t chunk = 128 * 1024;
     const uintptr_t end = PAGE_ALIGN((uintptr_t)ptr + len);
-    uintptr_t addr = (uintptr_t)ptr & PAGE_MASK;
+    const uintptr_t addr = (uintptr_t)ptr & PAGE_MASK;
 
     /* Neighboring keys often need the same page. */
     if (addr == *last && end - addr == PAGE_SIZE)
         return;
 
     *last = addr;
-
-    for (; addr < end; addr += chunk)
-        madvise((void *)addr, min_t(size_t, end - addr, chunk), MADV_WILLNEED);
+    vbr_willneed(ptr, len);
 }
 
 /* Read the parts of the index from media that cn_tree_find() is going to need.

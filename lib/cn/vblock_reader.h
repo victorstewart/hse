@@ -111,6 +111,16 @@ void
 vbr_madvise(const struct vblock_desc *vbd, uint off, uint len, int advice);
 
 /**
+ * vbr_willneed() - start to read a memory mapped range from media
+ * @addr:
+ * @len:
+ *
+ * This does not wait for the data.  It is only a hint, therefore errors don't matter.
+ */
+void
+vbr_willneed(const void *addr, size_t len);
+
+/**
  * vbr_value() - Get ptr to a value stored in a vblock
  * @vbd:   identifies vblock to read
  * @vboff: offset of value within vblock
