@@ -35,6 +35,16 @@ tests = {
         'link_args': syscall_fault_link_args,
     },
     'multi_kvdb_test': {},
+    'node_test': {
+        'include_directories': include_directories('../../../lib'),
+        'link_args': [
+            '-Wl,--wrap=cn_split',
+            '-Wl,--wrap=kvset_iter_create',
+            '-Wl,--wrap=route_map_lookup',
+            '-Wl,--wrap=route_map_lookupGT',
+            '-Wl,--wrap=sp3_work',
+        ],
+    },
     'prefix_delete_test': {},
     'transaction_api_test': {},
     'txn_cursor_test': {},

@@ -130,7 +130,8 @@ struct kvset {
     size_t ks_kvset_sz;
     uint64_t ks_ctime;
 
-    struct blk_list ks_purge; /* used by kvset split */
+    struct blk_list ks_purge;   /* used by kvset split */
+    struct kvset *ks_splitv[2]; /* kvsets that took over the mblocks, see kvset_split_done() */
 
     struct kvset_kblk ks_kblks[] HSE_L1D_ALIGNED;
 };

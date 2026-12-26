@@ -2069,6 +2069,7 @@ cn_comp_update_split(
 
         assert(kvset_get_work(le->le_kvset) == w);
 
+        kvset_split_done(ks, kvsets[k], kvsets[k + w->cw_kvset_cnt]);
         kvset_purge_blklist_add(ks, &w->cw_split.purge[k]);
         blk_list_free(&w->cw_split.purge[k]);
 

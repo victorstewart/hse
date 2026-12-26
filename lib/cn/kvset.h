@@ -227,6 +227,24 @@ kvset_mark_mbset_for_delete(struct kvset *ks, bool delete_blks);
 void
 kvset_purge_blklist_add(struct kvset *ks, struct blk_list *blks);
 
+/**
+ * kvset_split_done() - a node split has replaced ks with left and right
+ *
+ * @ks:    kvset that has been split
+ * @left:  new kvset, or NULL
+ * @right: new kvset, or NULL
+ *
+ * The new kvsets have taken over most of the kblocks and vblocks of ks, but ks still maps them, and
+ * others may read it for a long time (cursors do).  Without precautions these mblocks would go away
+ * as soon as the new kvsets are compacted, and the memory would then read as zeros or as somebody
+ * else's data.  So ks keeps the new kvsets, and thus the mblocks, until it is closed itself.
+ *
+ * That also covers the older kvsets that share the vblocks of ks because of a k-compaction: ks is
+ * not closed before the last of its mbsets has been destroyed (see kvset_mark_mbset_for_delete()).
+ */
+void
+kvset_split_done(struct kvset *ks, struct kvset *left, struct kvset *right);
+
 /* MTF_MOCK */
 struct mbset **
 kvset_get_vbsetv(struct kvset *km, uint *vbsetc);

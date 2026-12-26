@@ -832,6 +832,21 @@ kvset_purge_blklist_add(struct kvset *ks, struct blk_list *blks)
     }
 }
 
+void
+kvset_split_done(struct kvset *ks, struct kvset *left, struct kvset *right)
+{
+    struct kvset *splitv[] = { left, right };
+
+    for (int i = 0; i < NELEM(splitv); i++) {
+        assert(!ks->ks_splitv[i]);
+
+        if (splitv[i])
+            kvset_get_ref(splitv[i]);
+
+        ks->ks_splitv[i] = splitv[i];
+    }
+}
+
 static void
 cleanup_kblocks(struct kvset *ks)
 {
@@ -907,6 +922,10 @@ kvset_close(struct kvset *ks)
 
     if ((ks->ks_deleted != DEL_NONE) && !atomic_read(&ks->ks_delete_error))
         cndb_record_kvset_del_ack(ks->ks_cndb, ks->ks_delete_txn, ks->ks_delete_cookie);
+
+    /* From now on the mblocks that this kvset had in common with them may be deleted. */
+    for (int i = 0; i < NELEM(ks->ks_splitv); i++)
+        kvset_put_ref(ks->ks_splitv[i]);
 
     free((void *)ks->ks_klarge);
 
