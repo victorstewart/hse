@@ -668,6 +668,23 @@ sp3_work_wtype_garbage(
     struct list_head *head;
     uint kvsets;
 
+    head = &tn->tn_kvset_list;
+    kvsets = cn_ns_kvsets(&tn->tn_ns);
+
+    /* If there is just one kvset then open transactions and cursors may be the only reason that
+     * it still contains garbage.  Compacting it would yield the same kvset, over and over again.
+     * Hence wait until nobody needs its older contents any more.
+     */
+    if (kvsets == 1) {
+        le = list_last_entry(head, typeof(*le), le_link);
+
+        if (kvset_get_seqno_max(le->le_kvset) > cn_get_seqno_horizon(tn->tn_tree->cn)) {
+            *mark = le;
+            ev_debug(1);
+            return 0;
+        }
+    }
+
     /* First check to see if the idle node compaction logic
      * can perform a lightweight garbage collection.
      */
@@ -680,7 +697,6 @@ sp3_work_wtype_garbage(
     /* There is no low-hanging fruit, so until we have zcompact
      * we must issue a heavy-weight kv-compaction.
      */
-    head = &tn->tn_kvset_list;
     *mark = list_last_entry_or_null(head, typeof(*le), le_link);
     *action = CN_ACTION_COMPACT_KV;
     *rule = CN_RULE_GARBAGE;
@@ -1024,6 +1040,7 @@ sp3_work(
 
         case wtype_garbage:
             n_kvsets = sp3_work_wtype_garbage(spn, thresh, &mark, &action, &rule);
+            (*wp)->cw_resched = mark && !n_kvsets;
             break;
 
         case wtype_scatter:
