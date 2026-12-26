@@ -1692,6 +1692,135 @@ MTF_DEFINE_UTEST_PREPOST(c0sk_test, c0sk_get_test, no_fail_pre, no_fail_post)
     destroy_mock_cn(mock_cn);
 }
 
+static enum key_lookup_res lc_get_since_res;
+static uint64_t lc_get_since_seqno;
+
+static merr_t
+_lc_get_since(
+    struct lc *handle,
+    uint16_t skidx,
+    const struct kvs_ktuple *kt,
+    uint64_t view_seqno,
+    uintptr_t seqnoref,
+    uint64_t min_seqno,
+    enum key_lookup_res *res,
+    struct kvs_buf *vbuf)
+{
+    lc_get_since_seqno = min_seqno;
+    *res = lc_get_since_res;
+
+    return 0;
+}
+
+/* A ptomb in c0 does not hide what its own transaction has put, which may be in lc, or even in cn
+ * if the ingest isn't quite finished yet.
+ */
+MTF_DEFINE_UTEST_PREPOST(c0sk_test, get_ptomb_lc, no_fail_pre, no_fail_post)
+{
+    struct lc * const lc = (struct lc *)-1;
+    struct kvdb_rparams kvdb_rp = kvdb_rparams_defaults();
+    struct c0_kvmultiset *kvms = NULL;
+    struct kvs_ktuple kt, pt;
+    struct kvs_vtuple vt;
+    struct kvs_buf vbuf;
+    enum key_lookup_res res;
+    struct cn *mock_cn;
+    struct c0sk *c0sk;
+    atomic_ulong seqno;
+    uint64_t pt_seqno;
+    uint16_t skidx = 0;
+    char buf[16];
+    merr_t err;
+
+    kvdb_rp.c0_ingest_width = 16;
+
+    atomic_set(&seqno, 1);
+    err = c0sk_open(&kvdb_rp, 0, "mock_mp", &mock_health, &seqno, 0, &c0sk);
+    ASSERT_EQ(0, err);
+
+    err = create_mock_cn(&mock_cn, false, false, 3);
+    ASSERT_EQ(0, err);
+
+    err = c0sk_c0_register(c0sk, mock_cn, &skidx);
+    ASSERT_EQ(0, err);
+
+    err = c0kvms_create(1, &seqno, NULL, &kvms);
+    ASSERT_EQ(0, err);
+
+    err = c0sk_install_c0kvms(c0sk_h2r(c0sk), NULL, kvms);
+    ASSERT_EQ(0, err);
+
+    MOCK_SET(lc, _lc_get_since);
+    mapi_inject(mapi_idx_lc_ingest_seqno_get, 0);
+    c0sk_lc_set(c0sk, lc);
+
+    kvs_ktuple_init(&kt, "abc1", 4);
+    kvs_ktuple_init(&pt, "abc", 3);
+    kvs_vtuple_init(&vt, "value", 5);
+    kvs_buf_init(&vbuf, buf, sizeof(buf));
+
+    err = c0sk_put(c0sk, skidx, &kt, &vt, HSE_SQNREF_SINGLE);
+    ASSERT_EQ(0, err);
+    err = c0sk_prefix_del(c0sk, skidx, &pt, HSE_SQNREF_SINGLE);
+    ASSERT_EQ(0, err);
+
+    /* The ptomb hides the key. */
+    lc_get_since_res = NOT_FOUND;
+    lc_get_since_seqno = 0;
+    err = c0sk_get(c0sk, skidx, 3, &kt, atomic_read(&seqno), 0, &res, &vbuf);
+    ASSERT_EQ(0, err);
+    ASSERT_EQ(FOUND_PTMB, res);
+    pt_seqno = lc_get_since_seqno;
+    ASSERT_NE(0, pt_seqno);
+
+    /* The ptomb's transaction has put the key, too. */
+    lc_get_since_res = FOUND_VAL;
+    err = c0sk_get(c0sk, skidx, 3, &kt, atomic_read(&seqno), 0, &res, &vbuf);
+    ASSERT_EQ(0, err);
+    ASSERT_EQ(FOUND_VAL, res);
+    ASSERT_EQ(pt_seqno, lc_get_since_seqno);
+
+    /* All of that has been ingested, but the kvms is still in the list: ask cn, even if lc has
+     * dropped its part of it.
+     */
+    for (int i = 0; i < 2; i++) {
+        lc_get_since_res = i ? FOUND_VAL : NOT_FOUND;
+        mapi_inject(mapi_idx_lc_ingest_seqno_get, pt_seqno + 1);
+        err = c0sk_get(c0sk, skidx, 3, &kt, atomic_read(&seqno), 0, &res, &vbuf);
+        ASSERT_EQ(0, err);
+        ASSERT_EQ(NOT_FOUND, res);
+    }
+
+    /* The ptomb itself is not older than the ingest seqno. */
+    lc_get_since_res = NOT_FOUND;
+    mapi_inject(mapi_idx_lc_ingest_seqno_get, pt_seqno);
+    err = c0sk_get(c0sk, skidx, 3, &kt, atomic_read(&seqno), 0, &res, &vbuf);
+    ASSERT_EQ(0, err);
+    ASSERT_EQ(FOUND_PTMB, res);
+
+    /* A newer value is in c0, thus there is no reason to look elsewhere. */
+    mapi_inject(mapi_idx_lc_ingest_seqno_get, 0);
+    err = c0sk_put(c0sk, skidx, &kt, &vt, HSE_SQNREF_SINGLE);
+    ASSERT_EQ(0, err);
+    lc_get_since_seqno = 0;
+    err = c0sk_get(c0sk, skidx, 3, &kt, atomic_read(&seqno), 0, &res, &vbuf);
+    ASSERT_EQ(0, err);
+    ASSERT_EQ(FOUND_VAL, res);
+    ASSERT_EQ(5, vbuf.b_len);
+    ASSERT_EQ(0, memcmp(buf, "value", 5));
+    ASSERT_EQ(0, lc_get_since_seqno);
+
+    c0sk_lc_set(c0sk, NULL);
+    MOCK_UNSET(lc, _lc_get_since);
+
+    c0kvms_putref(kvms);
+
+    err = c0sk_close(c0sk);
+    ASSERT_EQ(0, err);
+
+    destroy_mock_cn(mock_cn);
+}
+
 #define HSE_C0_KVSET_CURSOR_MAX 64
 
 static struct c0_kvmultiset *deferred_release[HSE_C0_KVSET_CURSOR_MAX + 2];

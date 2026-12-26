@@ -69,6 +69,23 @@ lc_get(
     enum key_lookup_res *res,
     struct kvs_buf *vbuf);
 
+/**
+ * lc_get_since() - Like lc_get(), but ignore values that are older than min_seqno
+ *
+ * This does not look for ptombs.  LC may return a value that has been ingested meanwhile.
+ */
+/* MTF_MOCK */
+merr_t
+lc_get_since(
+    struct lc *handle,
+    uint16_t skidx,
+    const struct kvs_ktuple *kt,
+    uint64_t view_seqno,
+    uintptr_t seqnoref,
+    uint64_t min_seqno,
+    enum key_lookup_res *res,
+    struct kvs_buf *vbuf);
+
 /* MTF_MOCK */
 merr_t
 lc_pfx_probe(

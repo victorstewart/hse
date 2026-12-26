@@ -549,6 +549,7 @@ kvs_pfx_probe(
     uintptr_t seqnoref = 0;
     struct query_ctx qctx = { 0 };
     uint64_t tstart;
+    uint tombs;
     merr_t err;
 
     tstart = perfc_lat_start(pkvsl_pc);
@@ -583,14 +584,13 @@ exit:
 
     /* If any tombstone was encountered, a tomb_map is created. Free the tomb_map.
      */
+    tombs = qctx.tomb_map ? map_count_get(qctx.tomb_map) : 0;
     map_destroy(qctx.tomb_map);
 
     if (ev(err))
         return err;
 
-    perfc_dis_record(
-        &kvs->ikv_cd_pc, PERFC_DI_CD_TOMBSPERPROBE,
-        qctx.tomb_map ? map_count_get(qctx.tomb_map) : 0);
+    perfc_dis_record(&kvs->ikv_cd_pc, PERFC_DI_CD_TOMBSPERPROBE, tombs);
 
     switch (qctx.seen) {
     case 0:

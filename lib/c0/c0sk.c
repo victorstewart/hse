@@ -300,13 +300,14 @@ c0sk_get(
 {
     struct c0_kvmultiset *c0kvms;
     struct c0sk_impl *self;
+    struct lc *lc;
     uintptr_t key_seqref = 0, ptomb_seqref = 0;
     uint64_t start;
     uint64_t pfx_seq = 0, val_seq = 0;
-    uint64_t seq;
     merr_t err = 0;
 
     self = c0sk_h2r(handle);
+    lc = self->c0sk_lc;
     *res = NOT_FOUND;
 
     start = perfc_lat_startl(&self->c0sk_pc_op, PERFC_LT_C0SKOP_GET);
@@ -322,16 +323,15 @@ c0sk_get(
     cds_list_for_each_entry_rcu(c0kvms, &self->c0sk_kvmultisets, c0ms_link) {
         struct c0_kvset *c0kvs;
 
-        /* Search for ptomb if key is prefixed.
-         * [HSE_REVISIT] Can we skip this search when (pfx_seq > 0) ???
+        /* Search for ptomb if key is prefixed. The first one is the newest: nothing else gets into
+         * a prefix between a transaction's prefix delete and its commit, and what isn't part of a
+         * transaction gets into the kvmultisets in the order of its seqnos.
          */
-        if (pfx_len > 0) {
+        if (pfx_len > 0 && pfx_seq == 0) {
             c0kvs = c0kvms_ptomb_c0kvset_get(c0kvms);
             c0kvs_prefix_get_rcu(c0kvs, skidx, kt, view_seq, seqref, pfx_len, &ptomb_seqref);
 
-            seq = HSE_SQNREF_TO_ORDNL(ptomb_seqref);
-            if (seq > pfx_seq)
-                pfx_seq = seq;
+            pfx_seq = seqnoref_to_order(ptomb_seqref);
         }
 
         /* Search for latest value of key w/ seqno <= iseqno. */
@@ -340,18 +340,38 @@ c0sk_get(
         if (ev(err))
             break;
 
-        val_seq = HSE_SQNREF_TO_ORDNL(key_seqref);
-
-        if (*res != NOT_FOUND)
+        if (*res != NOT_FOUND) {
+            val_seq = seqnoref_to_order(key_seqref);
             break;
+        }
     }
     rcu_read_unlock();
 
     err = err ?: c0sk_lost_check(self);
 
     if (pfx_seq > val_seq) {
-        *res = FOUND_PTMB;
-        vbuf->b_len = 0;
+        bool ingested = false;
+
+        *res = NOT_FOUND;
+
+        /* The prefix deletes of a transaction precede its puts, hence they don't hide what it has
+         * put. That may have moved to lc.
+         */
+        if (lc && !err) {
+            err = lc_get_since(lc, skidx, kt, view_seq, seqref, pfx_seq, res, vbuf);
+
+            /* If lc has already dropped it then this must see the seqno of the ingest. */
+            atomic_thread_fence(memory_order_acquire);
+            ingested = pfx_seq < lc_ingest_seqno_get(lc);
+        }
+
+        if (ingested) {
+            /* If the ptomb has been ingested then so has what its transaction has put. */
+            *res = NOT_FOUND;
+        } else if (*res == NOT_FOUND) {
+            *res = FOUND_PTMB;
+            vbuf->b_len = 0;
+        }
     }
 
     if (start > 0) {
@@ -390,33 +410,28 @@ c0sk_pfx_probe(
     if (kt->kt_len < pfx_len)
         pfx_len = 0;
 
-    /* Search the list of c0_kvmultisets from newest to oldest...
-     */
     rcu_read_lock();
-    cds_list_for_each_entry_rcu(c0kvms, &self->c0sk_kvmultisets, c0ms_link) {
-        struct c0_kvset *c0kvs;
 
-        /* Search for ptomb if key is prefixed.
-         */
-        if (pfx_len > 0) {
-            c0kvs = c0kvms_ptomb_c0kvset_get(c0kvms);
+    /* Search the list of c0_kvmultisets from newest to oldest. The first ptomb is the newest, see
+     * c0sk_get(). It doesn't hide what its own transaction has put, wherever that is.
+     */
+    cds_list_for_each_entry_rcu(c0kvms, &self->c0sk_kvmultisets, c0ms_link) {
+        if (pfx_len > 0 && pfx_seq == 0) {
+            struct c0_kvset *c0kvs = c0kvms_ptomb_c0kvset_get(c0kvms);
+
             c0kvs_prefix_get_rcu(c0kvs, skidx, kt, view_seq, seqref, pfx_len, &ptomb_seqref);
 
-            pfx_seq = HSE_SQNREF_TO_ORDNL(ptomb_seqref);
+            pfx_seq = seqnoref_to_order(ptomb_seqref);
         }
 
         err = c0kvms_pfx_probe_rcu(
             c0kvms, skidx, kt, view_seq, seqref, sfx_len, res, qctx, kbuf, vbuf, pfx_seq);
-        if (ev(err))
-            break;
-
-        if (pfx_seq)
-            *res = FOUND_PTMB;
-
-        /* Break if found a ptomb or FOUND_MULTIPLE */
-        if (pfx_seq || qctx->seen > 1)
+        if (ev(err) || qctx->seen > 1)
             break;
     }
+
+    /* It is up to lc_pfx_probe() to return FOUND_PTMB, because lc must be searched, too. */
+    qctx->pt_seq = pfx_seq;
     rcu_read_unlock();
 
     return err ?: c0sk_lost_check(self);
@@ -1173,6 +1188,7 @@ c0sk_cursor_read(struct c0_cursor *cur, struct kvs_cursor_element *elem, bool *e
             struct key_immediate *dupi = &dup->bkv_key_imm;
             enum hse_seqno_state dup_state;
             uint64_t dup_seqno = 0;
+            bool dup_is_ptomb;
 
             if (key_imm_klen(imm) != key_imm_klen(dupi) ||
                 memcmp(bkv->bkv_key, dup->bkv_key, key_imm_klen(imm)))
@@ -1186,11 +1202,18 @@ c0sk_cursor_read(struct c0_cursor *cur, struct kvs_cursor_element *elem, bool *e
             }
 
             dup_state = seqnoref_to_seqno(dup_val->bv_seqnoref, &dup_seqno);
+            dup_is_ptomb = HSE_CORE_IS_PTOMB(dup_val->bv_value);
 
-            if (dup_state == HSE_SQNREF_STATE_UNDEFINED && !HSE_CORE_IS_PTOMB(dup_val->bv_seqnoref))
+            if (dup_state == HSE_SQNREF_STATE_UNDEFINED && !dup_is_ptomb)
                 break; /* Any non-ptomb from txn must be visible */
 
-            if (!is_ptomb && HSE_CORE_IS_PTOMB(dup_val->bv_seqnoref))
+            /* This key equals the prefix of a ptomb, which must hide other keys. */
+            if (!is_ptomb && dup_is_ptomb)
+                break;
+
+            /* The prefix deletes of a transaction precede its puts. */
+            if (is_ptomb && !dup_is_ptomb && state == HSE_SQNREF_STATE_DEFINED &&
+                dup_state == HSE_SQNREF_STATE_DEFINED && dup_seqno == seqno)
                 break;
 
             if (state == HSE_SQNREF_STATE_DEFINED && dup_state == HSE_SQNREF_STATE_DEFINED &&

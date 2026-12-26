@@ -648,22 +648,37 @@ copy_val(struct kvs_buf *vbuf, struct bonsai_val *val)
     return 0;
 }
 
-static uint64_t
-lc_seqnoref_to_seqno(uintptr_t seqnoref)
+merr_t
+lc_get_since(
+    struct lc *handle,
+    uint16_t skidx,
+    const struct kvs_ktuple *kt,
+    uint64_t view_seqno,
+    uintptr_t seqnoref,
+    uint64_t min_seqno,
+    enum key_lookup_res *res,
+    struct kvs_buf *vbuf)
 {
-    enum hse_seqno_state state;
-    uint64_t seq = 0;
+    struct lc_impl *self = lc_h2r(handle);
+    struct bonsai_val *val = NULL;
+    struct bonsai_skey skey;
+    uintptr_t oseqnoref;
+    merr_t err = 0;
 
-    state = seqnoref_to_seqno(seqnoref, &seq);
-    assert(state == HSE_SQNREF_STATE_UNDEFINED || state == HSE_SQNREF_STATE_DEFINED);
+    bn_skey_init(kt->kt_data, kt->kt_len, 0, skidx, &skey);
 
-    /* The seqnoref passed in is from c0kvs_findval() which returns an undefined seqnoref only if
-     * it matches the current transaction.
-     */
-    if (state == HSE_SQNREF_STATE_UNDEFINED)
-        seq = UINT64_MAX;
+    rcu_read_lock();
+    lc_get_main(self, &skey, view_seqno, seqnoref, res, &val, &oseqnoref);
+    if (val && seqnoref_to_order(oseqnoref) < min_seqno)
+        *res = NOT_FOUND;
 
-    return seq;
+    if (*res == FOUND_TMB)
+        vbuf->b_len = 0;
+    else if (*res == FOUND_VAL)
+        err = copy_val(vbuf, val);
+    rcu_read_unlock();
+
+    return err;
 }
 
 merr_t
@@ -697,12 +712,12 @@ lc_get(
 
         bn_skey_init(kt->kt_data, pfxlen, 0, skidx, &pfx_skey);
         lc_get_pfx(self, &pfx_skey, view_seqno, seqnoref, &oseqnoref);
-        pt_seq = lc_seqnoref_to_seqno(oseqnoref);
+        pt_seq = seqnoref_to_order(oseqnoref);
     }
 
     lc_get_main(self, &skey, view_seqno, seqnoref, res, &val, &oseqnoref);
     if (val)
-        val_seq = lc_seqnoref_to_seqno(oseqnoref);
+        val_seq = seqnoref_to_order(oseqnoref);
 
     /* Return value only if it has not yet been ingested */
     if (pt_seq > val_seq) {
@@ -762,8 +777,13 @@ lc_pfx_probe(
         bn_skey_init(kt->kt_data, pfxlen, 0, skidx, &pfx_skey);
         lc_get_pfx(self, &pfx_skey, view_seqno, seqnoref, &pt_seqref);
 
-        pt_seq = lc_seqnoref_to_seqno(pt_seqref);
+        pt_seq = seqnoref_to_order(pt_seqref);
     }
+
+    /* c0 may have a newer ptomb. Nevertheless there may be keys here that the ptomb doesn't hide,
+     * because the same transaction has put them.
+     */
+    pt_seq = max_t(uint64_t, pt_seq, qctx->pt_seq);
 
     root = rcu_dereference(self->lc_broot[1]);
     ingested_seq = lc_ib_head_seqno(self);
@@ -989,7 +1009,7 @@ lc_cursor_read(struct lc_cursor *cur, struct kvs_cursor_element *lc_elem, bool *
             /* If ptomb belongs to bound txn, set its seqno to that of the cursor (which in turn
              * is the bound txn's seqno) plus one - to include the entire view of the cursor.
              */
-            state = seqnoref_to_seqno(elem->kce_seqnoref, &seqno);
+            state = seqnoref_to_seqno(lc_elem->kce_seqnoref, &seqno);
             cur->lcc_ptomb_seq = state == HSE_SQNREF_STATE_DEFINED ? seqno : cur->lcc_seq_view + 1;
         }
 

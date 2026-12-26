@@ -349,10 +349,15 @@ key_obj_cmp_prefix(const struct key_obj *ko_pfx, const struct key_obj *ko_key)
     uint klen1 = key_obj_len(ko_pfx);
     uint klen2 = key_obj_len(ko_key);
 
+    int rc;
+
     if (HSE_LIKELY(klen1 <= klen2))
         return key_obj_ncmp(ko_pfx, ko_key, klen1);
 
-    return key_obj_ncmp(ko_pfx, ko_key, klen2);
+    /* ko_key is too short to have this prefix, even if it is a prefix of ko_pfx. */
+    rc = key_obj_ncmp(ko_pfx, ko_key, klen2);
+
+    return rc ? rc : 1;
 }
 
 static HSE_ALWAYS_INLINE struct key_obj *

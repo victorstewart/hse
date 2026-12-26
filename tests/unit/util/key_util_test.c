@@ -8,6 +8,7 @@
 #include <hse/util/arch.h>
 #include <hse/util/base.h>
 #include <hse/util/key_util.h>
+#include <hse/util/keycmp.h>
 #include <hse/util/minmax.h>
 
 #include <hse/test/mtf/framework.h>
@@ -569,6 +570,28 @@ MTF_DEFINE_UTEST(key_util_test, key_obj_cmp_prefix_test)
     /* ab is a prefix of ab2 */
     rc = key_obj_cmp_prefix(&ko1, &ko2);
     ASSERT_EQ(rc, 0);
+
+    /* ab2 is not a prefix of ab, but comes after it, like keycmp_prefix() says, too */
+    rc = key_obj_cmp_prefix(&ko2, &ko1);
+    ASSERT_GT(rc, 0);
+    ASSERT_GT(keycmp_prefix("ab2", 3, "ab", 2), 0);
+
+    rc = key_obj_cmp_prefix(&ko1, &ko1);
+    ASSERT_EQ(rc, 0);
+
+    make_key_obj(&ko1, NULL, 0, NULL, 0);
+    rc = key_obj_cmp_prefix(&ko2, &ko1);
+    ASSERT_GT(rc, 0);
+    rc = key_obj_cmp_prefix(&ko1, &ko2);
+    ASSERT_EQ(rc, 0);
+
+    make_key_obj(&ko1, "a", 1, "c", 1); /* ko1 = ac */
+    rc = key_obj_cmp_prefix(&ko2, &ko1);
+    ASSERT_LT(rc, 0);
+
+    make_key_obj(&ko1, "a", 1, "a", 1); /* ko1 = aa */
+    rc = key_obj_cmp_prefix(&ko2, &ko1);
+    ASSERT_GT(rc, 0);
 }
 
 MTF_DEFINE_UTEST(key_util_test, key_obj_copy_test)

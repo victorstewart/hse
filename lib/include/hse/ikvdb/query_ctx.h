@@ -15,10 +15,12 @@
  * @tomb_map: map for tombstones
  * @pos:      current position in the memory region backing tomb elems
  * @seen:     number of unique keys seen
+ * @pt_seq:   newest prefix tombstone seen
  */
 struct query_ctx {
     int pos;
     int seen;
+    uint64_t pt_seq;
     struct map *tomb_map;
 };
 

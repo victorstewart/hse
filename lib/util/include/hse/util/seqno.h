@@ -92,6 +92,25 @@ restart:
 }
 
 /**
+ * seqnoref_to_order() - get a number to compare what a reader sees
+ * @seqnoref: seqnoref of a value or tombstone in the reader's view
+ *
+ * What the reader's own transaction has changed is newer than anything else. Nothing else in the
+ * view can belong to a transaction that has not been committed.
+ */
+static inline uint64_t
+seqnoref_to_order(uintptr_t seqnoref)
+{
+    enum hse_seqno_state state;
+    uint64_t seqno = 0;
+
+    state = seqnoref_to_seqno(seqnoref, &seqno);
+    assert(state == HSE_SQNREF_STATE_UNDEFINED || state == HSE_SQNREF_STATE_DEFINED);
+
+    return state == HSE_SQNREF_STATE_UNDEFINED ? UINT64_MAX : seqno;
+}
+
+/**
  * seqnoref_ext_diff() - compute difference of two ordered ordinal values
  * @seq0:       ordinal seqno (the minuend)
  * @sqnref1:    valid seqnoref (the subtrahend)
