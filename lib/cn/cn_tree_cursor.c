@@ -39,23 +39,7 @@
 #include "kv_iterator.h"
 #include "kvset.h"
 #include "kvset_internal.h"
-
-/*
- * Min heap comparator for forward iteration.
- *
- * Returns:
- *   < 0 : a_blob < b_blob
- *   > 0 : a_blob > b_blob
- *  == 0 : a_blob == b_blob
- */
-static int
-cn_kv_cmp(const void *a_blob, const void *b_blob)
-{
-    const struct cn_kv_item *a = a_blob;
-    const struct cn_kv_item *b = b_blob;
-
-    return key_obj_cmp(&a->kobj, &b->kobj);
-}
+#include "ptomb_list.h"
 
 /*
  * Max heap comparator for reverse iteration.
@@ -198,7 +182,7 @@ cn_lcur_init(struct cn_level_cursor *lcur)
 
         lcur->cnlc_bh_max_cnt = bh_max_cnt;
         err = bin_heap_create(
-            lcur->cnlc_bh_max_cnt, cncur->cncur_reverse ? cn_kv_cmp_rev : cn_kv_cmp,
+            lcur->cnlc_bh_max_cnt, cncur->cncur_reverse ? cn_kv_cmp_rev : cn_kv_item_compare,
             &lcur->cnlc_bh);
         if (ev(err))
             return err;
@@ -269,8 +253,8 @@ cn_tree_cursor_create(struct cn_cursor *cur)
     cur->cncur_first_read = 1;
 
     cur->cncur_dgen = lcur->cnlc_dgen_hi;
-    err =
-        bin_heap_create(NUM_LEVELS, cur->cncur_reverse ? cn_kv_cmp_rev : cn_kv_cmp, &cur->cncur_bh);
+    err = bin_heap_create(
+        NUM_LEVELS, cur->cncur_reverse ? cn_kv_cmp_rev : cn_kv_item_compare, &cur->cncur_bh);
 
 out:
     if (err) {
@@ -327,9 +311,34 @@ cn_lcur_seek(struct cn_level_cursor *lcur, const void *key, uint32_t len)
     return err;
 }
 
+/* When a node is split then both new nodes get all of its ptombs, including the ones that cannot
+ * hide any of the keys in the range of the new node.  They would come at the wrong place in the
+ * order of the keys, because the nodes are read one after the other.
+ *
+ * All keys of the current node are less than or equal to cnlc_next_ekey, but greater than it in the
+ * case of a reverse cursor.
+ */
+static bool
+cn_lcur_is_stray_ptomb(const struct cn_level_cursor *lcur, const struct cn_kv_item *item)
+{
+    struct key_obj edge;
+
+    if (!item->vctx.is_ptomb || lcur->cnlc_level == 0 || lcur->cnlc_islast)
+        return false;
+
+    key2kobj(&edge, lcur->cnlc_next_ekey, lcur->cnlc_next_eklen);
+
+    if (!lcur->cnlc_cncur->cncur_reverse)
+        return key_obj_cmp(&item->kobj, &edge) > 0;
+
+    return key_obj_cmp(&item->kobj, &edge) < 0 && key_obj_cmp_prefix(&item->kobj, &edge) != 0;
+}
+
 static void
 cn_lcur_advance(struct cn_level_cursor *lcur)
 {
+    unsigned char seek[HSE_KVS_KEY_LEN_MAX];
+    uint seeklen;
     struct cn_cursor *cncur = lcur->cnlc_cncur;
     struct cn_tree *tree = cn_get_tree(cncur->cncur_cn);
     struct route_node *rtn_curr, *rtn_ekey;
@@ -375,6 +384,13 @@ cn_lcur_advance(struct cn_level_cursor *lcur)
 
     } while (!lcur->cnlc_islast && !table_len(lcur->cnlc_kvref_tab));
 
+    seeklen = lcur->cnlc_next_eklen;
+    memcpy(seek, lcur->cnlc_next_ekey, seeklen);
+
+    if (!lcur->cnlc_islast)
+        route_node_keycpy(
+            rtn_ekey, lcur->cnlc_next_ekey, sizeof(lcur->cnlc_next_ekey), &lcur->cnlc_next_eklen);
+
     rmlock_runlock(lock);
 
     if (ev(cncur->cncur_merr))
@@ -385,16 +401,9 @@ cn_lcur_advance(struct cn_level_cursor *lcur)
         return;
 
     if (lcur->cnlc_iterc) {
-        cncur->cncur_merr = cn_lcur_seek(lcur, lcur->cnlc_next_ekey, lcur->cnlc_next_eklen);
-        if (ev(cncur->cncur_merr))
-            return;
+        cncur->cncur_merr = cn_lcur_seek(lcur, seek, seeklen);
+        ev(cncur->cncur_merr);
     }
-
-    if (lcur->cnlc_islast)
-        return;
-
-    route_node_keycpy(
-        rtn_ekey, lcur->cnlc_next_ekey, sizeof(lcur->cnlc_next_ekey), &lcur->cnlc_next_eklen);
 }
 
 MTF_STATIC bool
@@ -404,29 +413,31 @@ cn_lcur_read(struct element_source *es, void **element)
     struct cn_kv_item *popme;
     bool more;
 
-    more = bin_heap_peek(lcur->cnlc_bh, (void **)&popme);
-
-    while (!more) {
-        if (lcur->cnlc_level == 0 || lcur->cnlc_islast)
-            return false;
-
-        cn_lcur_advance(lcur);
-        if (ev(lcur->cnlc_cncur->cncur_merr))
-            return false;
-
+    do {
         more = bin_heap_peek(lcur->cnlc_bh, (void **)&popme);
-    }
 
-    lcur->cnlc_item = *popme;
-    *element = &lcur->cnlc_item;
+        while (!more) {
+            if (lcur->cnlc_level == 0 || lcur->cnlc_islast)
+                return false;
 
-    bin_heap_pop(lcur->cnlc_bh, (void **)&popme);
+            cn_lcur_advance(lcur);
+            if (ev(lcur->cnlc_cncur->cncur_merr))
+                return false;
 
-    /* The iterator ended early, thus keys would be missing. */
-    if (ev(kvset_cursor_es_h2r(lcur->cnlc_item.src)->kvi_err)) {
-        lcur->cnlc_cncur->cncur_merr = kvset_cursor_es_h2r(lcur->cnlc_item.src)->kvi_err;
-        return false;
-    }
+            more = bin_heap_peek(lcur->cnlc_bh, (void **)&popme);
+        }
+
+        lcur->cnlc_item = *popme;
+        *element = &lcur->cnlc_item;
+
+        bin_heap_pop(lcur->cnlc_bh, (void **)&popme);
+
+        /* The iterator ended early, thus keys would be missing. */
+        if (ev(kvset_cursor_es_h2r(lcur->cnlc_item.src)->kvi_err)) {
+            lcur->cnlc_cncur->cncur_merr = kvset_cursor_es_h2r(lcur->cnlc_item.src)->kvi_err;
+            return false;
+        }
+    } while (cn_lcur_is_stray_ptomb(lcur, &lcur->cnlc_item));
 
     return true;
 }
@@ -630,6 +641,10 @@ cur_item_pfx_cmp(struct cn_cursor *cur, struct cn_kv_item *item)
  *
  * This function ensures that the pointers in item do not become invalid due to a crossover while
  * duplicate keys are being dropped. This function must be called at the beginning of the merge loop.
+ *
+ * The duplicates are older versions of the key. They must stay if this version is too new for the
+ * cursor's view, because the cursor may see one of them. Hence cncur_drop_dups tells whether to
+ * drop them.
  */
 static void
 cn_tree_cursor_advance_safe(struct cn_cursor *cur)
@@ -649,8 +664,9 @@ cn_tree_cursor_advance_safe(struct cn_cursor *cur)
     kvset_get_ref(ks);
 
     bin_heap_pop(cur->cncur_bh, (void **)&popme); /* advance the cursor */
-    if (!cur->cncur_merr)
+    if (cur->cncur_drop_dups && !cur->cncur_merr)
         drop_dups(cur, &item.kobj); /* push on past the duplicates */
+    cur->cncur_drop_dups = 0;
 
     kvset_put_ref(ks);
 }
@@ -689,6 +705,8 @@ cn_tree_cursor_read(struct cn_cursor *cur, struct kvs_cursor_element *elem, bool
             cn_tree_cursor_advance_safe(cur);
             if (ev(cur->cncur_merr))
                 return cur->cncur_merr;
+        } else {
+            cur->cncur_drop_dups = 0;
         }
 
         cur->cncur_first_read = 0;
@@ -722,6 +740,10 @@ cn_tree_cursor_read(struct cn_cursor *cur, struct kvs_cursor_element *elem, bool
         if (!found)
             continue; /* Key doesn't have a value in the cursor's view. */
 
+        /* A key may equal the prefix of a ptomb, but it isn't a version of the ptomb. */
+        if (vtype != VTYPE_PTOMB)
+            cur->cncur_drop_dups = 1;
+
         cur->cncur_merr =
             kvset_iter_val_get(kv_iter, &item->vctx, vtype, vbidx, vboff, &vdata, &vlen, &complen);
         if (ev(cur->cncur_merr))
@@ -740,10 +762,10 @@ cn_tree_cursor_read(struct cn_cursor *cur, struct kvs_cursor_element *elem, bool
         if (vtype == VTYPE_PTOMB) {
             found = false;
 
-            /* In case of duplicate ptombs, we need just the first (newest) ptomb in the cursor's
-             * view.
+            /* Of all versions we just need the newest ptomb in the cursor's view.  It isn't always
+             * the first one, see ptomb_list_merge().
              */
-            if (!cur->cncur_pt_set) {
+            if (!cur->cncur_pt_set || seq > cur->cncur_pt_seq) {
                 struct cn_level_cursor *pt_lcur;
                 assert(cur->cncur_tree_pfxlen > 0);
 

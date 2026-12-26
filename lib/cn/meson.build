@@ -28,6 +28,7 @@ cn_sources = files(
     'mbset.c',
     'move.c',
     'node_split.c',
+    'ptomb_list.c',
     'route.c',
     'spill.c',
     'vblock_builder.c',

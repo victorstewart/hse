@@ -646,6 +646,7 @@ static struct mapi_injection cn_inject_list[] = {
     { mapi_idx_cn_periodic, MAPI_RC_SCALAR, 0 },
     { mapi_idx_cn_is_capped, MAPI_RC_SCALAR, 0 },
     { mapi_idx_cn_disable_maint, MAPI_RC_SCALAR, 0 },
+    { mapi_idx_cn_cursor_err, MAPI_RC_SCALAR, 0 },
 
     { mapi_idx_cn_get_rp, MAPI_RC_PTR, &mocked_kvs_rparams },
     { mapi_idx_cn_get_cparams, MAPI_RC_PTR, &mocked_kvs_cparams },

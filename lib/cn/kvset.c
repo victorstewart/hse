@@ -1463,7 +1463,7 @@ kvset_pfx_lookup(
     struct kvs_vtuple_ref vref;
     struct kvset_kblk *kblk;
     merr_t err;
-    uint64_t pt_seq = 0;
+    bool has_ptomb;
     int kbidx, last;
     const void *kmd;
     unsigned char foundkey[HSE_KVS_KEY_LEN_MAX];
@@ -1477,8 +1477,9 @@ kvset_pfx_lookup(
     if (ev(err))
         return err;
 
-    if (*res == FOUND_PTMB)
-        pt_seq = vref.vr_seq;
+    has_ptomb = *res == FOUND_PTMB;
+    if (has_ptomb)
+        qctx->pt_seq = max_t(uint64_t, qctx->pt_seq, vref.vr_seq);
 
     /* Find the relevant wbt and starting kbidx */
     kbidx = kvset_kblk_start(ks, kt->kt_data, -kt->kt_len, 0);
@@ -1538,7 +1539,7 @@ get_more:
         if (*res == NOT_FOUND)
             goto get_more;
 
-        if (pt_seq && vseq < pt_seq)
+        if (vseq < qctx->pt_seq)
             goto get_more; /* key is hidden behind ptomb; skip */
     }
 
@@ -1583,7 +1584,7 @@ get_more:
     }
 
 done:
-    if (pt_seq)
+    if (has_ptomb)
         *res = FOUND_PTMB;
 
     return 0;

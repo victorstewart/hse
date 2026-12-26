@@ -961,13 +961,19 @@ cn_tree_prefix_probe(
 
     while (node) {
         struct kvset_list_entry *le;
+        uint64_t pt_dgen = 0;
 
         /* Search kvsets from newest to oldest (head to tail).
-         * If an error occurs or a key is found, return immediately.
+         * If an error occurs or a second key is found, return immediately.
          */
         list_for_each_entry(le, &node->tn_kvset_list, le_link) {
             struct kvset *kvset = le->le_kvset;
 
+            /* A ptomb hides what is in older kvsets, see cn_tree_find(). */
+            if (kvset_get_dgen(kvset) < pt_dgen)
+                break;
+
+            *res = NOT_FOUND;
             err = kvset_pfx_lookup(kvset, kt, &kdisc, seq, res, wbti, kbuf, vbuf, qctx);
             if (err)
                 goto done;
@@ -975,9 +981,17 @@ cn_tree_prefix_probe(
             if (qctx->seen > 1 || *res == FOUND_PTMB) {
                 if (!atomic_read(&node->tn_readers))
                     atomic_inc(&node->tn_readers);
-                goto done;
+
+                if (qctx->seen > 1)
+                    goto done;
+
+                pt_dgen = max_t(uint64_t, pt_dgen, kvset_get_dgen_lo(kvset));
             }
         }
+
+        /* The leaf nodes are older than the root node, but not than each other. */
+        if (pt_dgen > 0 && !cn_node_isleaf(node))
+            goto done;
 
         if (cn_node_isleaf(node)) {
             int rc;
@@ -1015,6 +1029,11 @@ done:
 /* Find the newest kvset that has the given key, and where its value is.
  * The caller must hold ct_lock.  Adds the number of kvsets that did not have
  * the key to @depth.
+ *
+ * Usually, a ptomb hides everything in older kvsets.  But if two leaf nodes have
+ * been joined, then this is only true of the kvsets that come from the same one
+ * of these nodes, because both of them had the ptomb.  A kvset of the other one
+ * may have newer data, but only if the kvsets' dgens overlap.
  */
 static HSE_ALWAYS_INLINE merr_t
 cn_tree_find(
@@ -1031,26 +1050,48 @@ cn_tree_find(
 
     while (node) {
         struct kvset_list_entry *le;
+        uint64_t pt_dgen = 0;
 
         /* Search kvsets from newest to oldest (head to tail).
          * If an error occurs or a key is found, return immediately.
          */
         list_for_each_entry(le, &node->tn_kvset_list, le_link) {
             struct kvset *kvset = le->le_kvset;
+            enum key_lookup_res kvset_res = NOT_FOUND;
+            struct kvs_vtuple_ref kvset_vref;
             merr_t err;
 
-            err = kvset_lookup_vref(kvset, kt, kdisc, seq, res, vref);
+            if (HSE_UNLIKELY(*res == FOUND_PTMB) && kvset_get_dgen(kvset) < pt_dgen)
+                break;
+
+            err = kvset_lookup_vref(kvset, kt, kdisc, seq, &kvset_res, &kvset_vref);
             if (ev(err))
                 return err;
 
-            if (*res != NOT_FOUND) {
-                if (!atomic_read(&node->tn_readers))
-                    atomic_inc(&node->tn_readers);
-                *kvsetp = kvset;
-                return 0;
+            if (kvset_res == NOT_FOUND) {
+                if (*res == NOT_FOUND)
+                    ++*depth;
+                continue;
             }
 
-            ++*depth;
+            if (*res == NOT_FOUND || kvset_vref.vr_seq > vref->vr_seq ||
+                (kvset_vref.vr_seq == vref->vr_seq && kvset_res != FOUND_PTMB))
+            {
+                *res = kvset_res;
+                *vref = kvset_vref;
+                *kvsetp = kvset;
+            }
+
+            if (kvset_res != FOUND_PTMB)
+                break;
+
+            pt_dgen = max_t(uint64_t, pt_dgen, kvset_get_dgen_lo(kvset));
+        }
+
+        if (*res != NOT_FOUND) {
+            if (!atomic_read(&node->tn_readers))
+                atomic_inc(&node->tn_readers);
+            break;
         }
 
         if (cn_node_isleaf(node))
@@ -2580,7 +2621,7 @@ cn_kvset_can_zspill(struct kvset *ks, struct route_map *map)
      * This is done by padding the maxptkey with 0xff and using that as the max key of the kvset.
      */
     if (maxptkey && keycmp_prefix(maxptkey, maxptklen, maxkey, maxklen) == 0) {
-        maxklen = maxptklen;
+        maxklen = sizeof(maxkbuf);
 
         memcpy(maxkbuf, maxptkey, maxptklen);
         memset(maxkbuf + maxptklen, 0xff, sizeof(maxkbuf) - maxptklen);

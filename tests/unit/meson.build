@@ -76,6 +76,7 @@ components = {
         'kcompact_test': {},
         'kvset_builder_test': {},
         'mbset_test': {},
+        'merge_model_test': {},
         'merge_test': {
             'args': [
                 meson.current_source_dir() / 'cn/merge-test-cases',

@@ -50,6 +50,8 @@ struct fake_kvset {
     struct vgmap *vgmap;
     char min_key;
     char max_key;
+    enum key_lookup_res lookup_res;
+    uint64_t lookup_seq;
     struct fake_kvset *next;
 };
 
@@ -834,6 +836,121 @@ MTF_DEFINE_UTEST_PRE(test, cn_node_get_minmax, test_setup)
     ASSERT_EQ(0, keycmp(kbuf, klen, &max, 1));
 
     test_tree_destroy(&t);
+}
+
+static merr_t
+_kvset_lookup_vref(
+    struct kvset *handle,
+    struct kvs_ktuple *kt,
+    const struct key_disc *kdisc,
+    uint64_t seq,
+    enum key_lookup_res *res,
+    struct kvs_vtuple_ref *vref)
+{
+    const struct fake_kvset *kvset = (struct fake_kvset *)handle;
+
+    *res = kvset->lookup_res;
+    vref->vr_seq = kvset->lookup_seq;
+
+    return 0;
+}
+
+static merr_t
+_kvset_lookup_val(struct kvset *handle, struct kvs_vtuple_ref *vref, struct kvs_buf *vbuf)
+{
+    /* The reference must belong to the kvset. */
+    if (vref->vr_seq != ((struct fake_kvset *)handle)->lookup_seq)
+        return merr(EBUG);
+
+    vbuf->b_len = vref->vr_seq;
+
+    return 0;
+}
+
+/* The dgens of the kvsets of a node overlap if it is the result of joining two nodes.  A ptomb,
+ * which both nodes have got, does not hide what is newer.
+ */
+MTF_DEFINE_UTEST_PRE(test, lookup_in_joined_node, test_setup)
+{
+    static const struct {
+        struct {
+            uint64_t dgen_hi, dgen_lo;
+            enum key_lookup_res res;
+            uint64_t seq;
+        } kvsetv[3]; /* from newest to oldest */
+        enum key_lookup_res res;
+        uint64_t seq; /* of the value */
+    } testv[] = {
+        { { { 10, 1, NOT_FOUND, 0 }, { 9, 2, NOT_FOUND, 0 } }, NOT_FOUND, 0 },
+        { { { 10, 1, NOT_FOUND, 0 }, { 9, 2, FOUND_VAL, 5 } }, FOUND_VAL, 5 },
+        { { { 10, 1, FOUND_PTMB, 5 }, { 9, 6, FOUND_VAL, 7 } }, FOUND_VAL, 7 },
+        { { { 10, 1, FOUND_PTMB, 5 }, { 9, 6, FOUND_TMB, 7 } }, FOUND_TMB, 0 },
+        { { { 10, 1, FOUND_PTMB, 9 }, { 9, 6, FOUND_VAL, 7 } }, FOUND_PTMB, 0 },
+
+        /* one transaction has deleted the prefix and put the key */
+        { { { 10, 1, FOUND_PTMB, 7 }, { 9, 6, FOUND_VAL, 7 } }, FOUND_VAL, 7 },
+        { { { 10, 6, FOUND_VAL, 7 }, { 9, 1, FOUND_PTMB, 7 } }, FOUND_VAL, 7 },
+
+        /* another ptomb between them */
+        { { { 10, 1, FOUND_PTMB, 5 }, { 9, 6, FOUND_PTMB, 4 }, { 6, 2, FOUND_VAL, 7 } },
+          FOUND_VAL,
+          7 },
+        { { { 10, 1, FOUND_PTMB, 9 }, { 9, 6, FOUND_PTMB, 5 }, { 6, 2, FOUND_VAL, 7 } },
+          FOUND_PTMB,
+          0 },
+
+        /* The last kvset is older than the ptomb, hence there is no need to search it. */
+        { { { 10, 6, FOUND_PTMB, 5 }, { 5, 1, FOUND_VAL, 7 } }, FOUND_PTMB, 0 },
+        { { { 10, 1, FOUND_PTMB, 5 }, { 9, 6, FOUND_PTMB, 5 }, { 5, 1, FOUND_VAL, 7 } },
+          FOUND_PTMB,
+          0 },
+    };
+
+    struct kvs_cparams cp = { .pfx_len = 2 };
+
+    MOCK_SET(kvset, _kvset_lookup_vref);
+    MOCK_SET(kvset, _kvset_lookup_val);
+
+    for (int i = 0; i < NELEM(testv); i++) {
+        struct fake_kvset *head = NULL, *kvset;
+        enum key_lookup_res res;
+        struct cn_tree *tree;
+        struct kvs_ktuple kt;
+        struct kvs_buf vbuf;
+        merr_t err;
+
+        err = cn_tree_create(&tree, 0, &cp, &mock_health, rp);
+        ASSERT_EQ(0, err);
+
+        for (int k = 0; k < NELEM(testv[i].kvsetv) && testv[i].kvsetv[k].dgen_hi; k++) {
+            kvset = fake_kvset_open(&head, testv[i].kvsetv[k].dgen_hi);
+            ASSERT_NE(NULL, kvset);
+
+            kvset->dgen_lo = testv[i].kvsetv[k].dgen_lo;
+            kvset->lookup_res = testv[i].kvsetv[k].res;
+            kvset->lookup_seq = testv[i].kvsetv[k].seq;
+
+            err = cn_tree_insert_kvset(tree, (struct kvset *)kvset, 0);
+            ASSERT_EQ(0, err);
+        }
+
+        kvs_ktuple_init(&kt, "abc", 3);
+        kvs_buf_init(&vbuf, NULL, 0);
+
+        err = cn_tree_lookup(tree, NULL, &kt, 10, &res, NULL, &vbuf);
+        ASSERT_EQ(0, err);
+        ASSERT_EQ(testv[i].res, res);
+        ASSERT_EQ(testv[i].seq, vbuf.b_len);
+
+        cn_tree_destroy(tree);
+        while ((kvset = head)) {
+            head = kvset->next;
+            fake_kvset_destroy(kvset);
+        }
+    }
+
+    MOCK_UNSET(kvset, _kvset_lookup_vref);
+    MOCK_UNSET(kvset, _kvset_lookup_val);
 }
 
 #define MY_TEST1(NAME, N1, V1, VERBOSE)                     \

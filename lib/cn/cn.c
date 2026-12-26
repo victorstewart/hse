@@ -1411,6 +1411,12 @@ cn_cursor_seek(struct cn_cursor *cursor, const void *key, uint32_t len, struct k
 }
 
 merr_t
+cn_cursor_err(const struct cn_cursor *cursor)
+{
+    return cursor->cncur_merr;
+}
+
+merr_t
 cn_cursor_read(struct cn_cursor *cursor, struct kvs_cursor_element *elem, bool *eof)
 {
     return cn_tree_cursor_read(cursor, elem, eof);

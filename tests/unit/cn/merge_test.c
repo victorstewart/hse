@@ -359,7 +359,8 @@ kvset_get_nth(
     const void **key,
     uint *key_len,
     void **val,
-    uint *val_len)
+    uint *val_len,
+    bool *is_ptomb)
 {
     cJSON *key_node;
     cJSON *value_nodes;
@@ -376,6 +377,10 @@ kvset_get_nth(
         my_assert(cJSON_IsString(value_node));
         *val = cJSON_GetStringValue(value_node);
         *val_len = strlen(*val);
+
+        /* A kvset keeps its ptombs apart from the other keys. */
+        value_node = cJSON_GetArrayItem(cJSON_GetArrayItem(value_nodes, 0), 1);
+        *is_ptomb = ydoc_node_as_vtype(value_node) == VTYPE_PTOMB;
     }
 
     return eof;
@@ -583,11 +588,12 @@ _kvset_iter_next_key(struct kv_iterator *kvi, struct key_obj *kobj, struct kvset
     void *vdata;
     uint vlen;
     uint nth_key = iter->cursor;
+    bool is_ptomb;
 
     kobj->ko_pfx = 0;
     kobj->ko_pfx_len = 0;
-    kvi->kvi_eof =
-        kvset_get_nth(iter->kvset_node, nth_key, &kobj->ko_sfx, &kobj->ko_sfx_len, &vdata, &vlen);
+    kvi->kvi_eof = kvset_get_nth(
+        iter->kvset_node, nth_key, &kobj->ko_sfx, &kobj->ko_sfx_len, &vdata, &vlen, &is_ptomb);
     if (kvi->kvi_eof) {
         if (tp.verbose >= VERBOSE_PER_KEY2)
             printf("iter_next_key src %d ent %d EOF\n", iter->src, nth_key);
@@ -615,6 +621,8 @@ _kvset_iter_next_key(struct kv_iterator *kvi, struct key_obj *kobj, struct kvset
     /* Spill is always called with a node_dgen of 0, set the kv-pair's dgen to something larger than 0.
      */
     vc->dgen = 10;
+    vc->is_ptomb = is_ptomb;
+
     return 0;
 }
 
@@ -1088,12 +1096,14 @@ run_all_errors(struct mtf_test_info *lcl_ti)
                 struct key_obj kobj;
                 void *vdata;
                 uint vlen;
+                bool is_ptomb;
 
                 /* Is there such a key? */
-                tp.failed = tp.fail_key == 0 ||
+                tp.failed =
+                    tp.fail_key == 0 ||
                     !kvset_get_nth(
-                                cJSON_GetArrayItem(tp.inp_kvset_nodev, tp.fail_src),
-                                tp.fail_key - 1, &kobj.ko_sfx, &kobj.ko_sfx_len, &vdata, &vlen);
+                        cJSON_GetArrayItem(tp.inp_kvset_nodev, tp.fail_src), tp.fail_key - 1,
+                        &kobj.ko_sfx, &kobj.ko_sfx_len, &vdata, &vlen, &is_ptomb);
                 if (!tp.failed)
                     break;
 

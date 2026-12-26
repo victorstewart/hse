@@ -28,6 +28,7 @@
 #include "cn_tree_internal.h"
 #include "kv_iterator.h"
 #include "kvset.h"
+#include "ptomb_list.h"
 #include "route.h"
 #include "spill.h"
 
@@ -98,8 +99,11 @@ struct spillctx {
 
     /* Ptomb */
     struct key_obj pt_kobj;
-    uint64_t pt_seq; /* [HSE_REVISIT]: Need a list of seqnos to carry all ptombs across leaves. */
+    uint64_t pt_seq;
     bool pt_set;
+
+    /* All versions of the ptomb, newest first. The subsequent nodes may need them, too. */
+    struct ptomb_list ptombs;
 };
 
 merr_t
@@ -161,6 +165,7 @@ cn_spill_destroy(struct spillctx *sctx)
         return;
 
     bin_heap_destroy(sctx->bh);
+    ptomb_list_free(&sctx->ptombs);
     free(sctx);
 }
 
@@ -209,7 +214,12 @@ cn_subspill(
     merr_t err;
 
     uint64_t seq, emitted_seq = 0, emitted_seq_pt = 0;
-    bool emitted_val = false, bg_val = false;
+    bool emitted_val = false;
+
+    /* Whether older versions can be dropped, indexed by whether it is a ptomb. A key may equal the
+     * prefix of a ptomb, but it isn't a version of the ptomb.
+     */
+    bool bg_val[2] = { false, false };
 
     uint64_t tstart, tprog = 0;
     uint64_t dbg_prev_seq = 0;
@@ -271,20 +281,38 @@ cn_subspill(
     /* Add ptomb to 'child' if a ptomb context is carried forward from the
      * previous node spill, i.e., this ptomb spans across multiple children.
      */
-    if (sctx->pt_set && (!w->cw_drop_tombs || sctx->pt_seq > w->cw_horizon)) {
-        err = kvset_builder_add_val(child, &sctx->pt_kobj, HSE_CORE_TOMB_PFX, 0, sctx->pt_seq, 0);
-        if (!err)
+    if (sctx->pt_set) {
+        bool added = false;
+
+        err = 0;
+
+        for (uint i = 0; i < sctx->ptombs.pl_verc && !err; i++) {
+            const struct ptomb_version *pt = sctx->ptombs.pl_verv + i;
+
+            if (pt->pv_dgen <= node_dgen)
+                continue; /* node has it already */
+
+            if (w->cw_drop_tombs && pt->pv_seq <= w->cw_horizon)
+                continue;
+
+            err = kvset_builder_add_val(child, &sctx->pt_kobj, HSE_CORE_TOMB_PFX, 0, pt->pv_seq, 0);
+            added = true;
+        }
+
+        if (added && !err) {
             err = kvset_builder_add_key(child, &sctx->pt_kobj);
+
+            w->cw_stats.ms_keys_out++;
+            w->cw_stats.ms_key_bytes_out += key_obj_len(&sctx->pt_kobj);
+
+            ss->ss_added = true;
+        }
 
         if (err) {
             kvset_builder_destroy(child);
             return err;
         }
 
-        w->cw_stats.ms_keys_out++;
-        w->cw_stats.ms_key_bytes_out += key_obj_len(&sctx->pt_kobj);
-
-        ss->ss_added = true;
         if (key_obj_cmp_prefix(&sctx->pt_kobj, &ekobj) < 0)
             sctx->pt_set = false;
     }
@@ -300,7 +328,7 @@ cn_subspill(
         curr_klen = key_obj_len(&sctx->curr->kobj);
 
         if (new_key) {
-            bg_val = false;
+            bg_val[false] = bg_val[true] = false;
             emitted_val = false;
             emitted_seq = 0;
             emitted_seq_pt = 0;
@@ -314,12 +342,13 @@ cn_subspill(
                 sctx->pt_set = false; /* cached ptomb key is no longer valid */
         }
 
-        while (!bg_val) {
+        while (!bg_val[sctx->curr->vctx.is_ptomb]) {
             const void *vdata = NULL;
             bool should_emit = false;
             enum kmd_vtype vtype;
             uint32_t vbidx;
             uint32_t vboff;
+            bool node_has_it;
             bool direct;
 
             if (tstart > 0)
@@ -362,20 +391,35 @@ cn_subspill(
             dbg_nvals_this_key++;
             dbg_prev_seq = seq;
 
-            if (sctx->curr->vctx.dgen <= node_dgen)
+            /* If this node has the kvset already because the previous attempt to spill it didn't
+             * get further than that, then the subsequent nodes still need its ptombs.
+             */
+            node_has_it = sctx->curr->vctx.dgen <= node_dgen;
+            if (node_has_it && !HSE_CORE_IS_PTOMB(vdata))
                 break;
 
-            bg_val = (seq <= w->cw_horizon);
+            bg_val[sctx->curr->vctx.is_ptomb] = (seq <= w->cw_horizon);
 
-            if (bg_val && sctx->pt_set && w->cw_horizon >= sctx->pt_seq && sctx->pt_seq > seq)
+            if (seq <= w->cw_horizon && sctx->pt_set && w->cw_horizon >= sctx->pt_seq &&
+                sctx->pt_seq > seq)
                 break; /* drop val if it and pt are beyond horizon */
 
             /* Set ptomb context irrespective of bg_val for tombstone propagation */
             if (HSE_CORE_IS_PTOMB(vdata)) {
+                if (!sctx->pt_set)
+                    sctx->ptombs.pl_verc = 0;
+
+                err = ptomb_list_add(&sctx->ptombs, seq, sctx->curr->vctx.dgen);
+                if (err)
+                    break;
+
                 sctx->pt_set = true;
                 sctx->pt_kobj = sctx->curr->kobj;
                 sctx->pt_seq = seq;
             }
+
+            if (node_has_it)
+                continue;
 
             if (HSE_CORE_IS_PTOMB(vdata))
                 should_emit = !emitted_seq_pt || seq < emitted_seq_pt;
@@ -388,7 +432,7 @@ cn_subspill(
              * the same sequence number, then only the value from the first kvset is emitted.
              */
             if (should_emit) {
-                if (w->cw_drop_tombs && HSE_CORE_IS_TOMB(vdata) && bg_val)
+                if (w->cw_drop_tombs && HSE_CORE_IS_TOMB(vdata) && seq <= w->cw_horizon)
                     continue; /* skip value */
 
                 err = kvset_builder_add_val(child, &sctx->curr->kobj, vdata, vlen, seq, complen);
@@ -406,7 +450,7 @@ cn_subspill(
                  * numbers. The following assertions verify that we aren't here for other
                  * reasons (e.g., input kvsets that violate assumptions about sequence numbers).
                  */
-                assert(dbg_prev_idx < idx);
+                assert(dbg_prev_idx <= idx); /* equal if there also is a ptomb */
                 assert(seq == emitted_seq);
                 if (seq > emitted_seq)
                     seqno_errcnt++;

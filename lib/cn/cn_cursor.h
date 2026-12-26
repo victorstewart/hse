@@ -98,6 +98,7 @@ struct cn_cursor {
     uint32_t cncur_pt_set : 1;
     uint32_t cncur_pt_level : 1;
     uint32_t cncur_first_read : 1;
+    uint32_t cncur_drop_dups : 1; /* skip the older versions of the last key */
 
     struct cn_merge_stats cncur_stats;
     struct kc_filter *cncur_filter;
@@ -132,6 +133,11 @@ cn_cursor_seek(
 /* MTF_MOCK */
 merr_t
 cn_cursor_read(struct cn_cursor *cursor, struct kvs_cursor_element *elem, bool *eof);
+
+/* Returns what has gone wrong, if the cursor's element source ended early. */
+/* MTF_MOCK */
+merr_t
+cn_cursor_err(const struct cn_cursor *cursor);
 
 /* MTF_MOCK */
 void

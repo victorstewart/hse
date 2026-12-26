@@ -556,6 +556,62 @@ MTF_DEFINE_UTEST_PREPOST(cn_tree_cursor_test, with_ptomb, pre_test, post_test)
     route_map_destroy(tree.ct_route_map);
 }
 
+/* If two nodes have been joined then the first version of a ptomb isn't always the newest one. */
+MTF_DEFINE_UTEST_PREPOST(cn_tree_cursor_test, older_ptomb_first, pre_test, post_test)
+{
+    struct cn_cursor cur = {
+        .cncur_seqno = 10,
+        .cncur_tree_pfxlen = 2,
+        .cncur_pfx = "a",
+        .cncur_pfxlen = 1,
+    };
+    struct kvs_cursor_element elem;
+    struct route_node *rnode;
+    struct cn_tree_node tn;
+    const char ekey = 'z';
+    bool eof = false;
+    struct kv kv[7];
+    merr_t err;
+
+    kv_start();
+    kv_add(&kv[0], "ab", 2, VTYPE_PTOMB);
+    kv_add(&kv[1], "ab", 6, VTYPE_PTOMB);
+    kv_add(&kv[2], "ab", 11, VTYPE_PTOMB); /* not in the cursor's view */
+    kv_add(&kv[3], "ab", 4, VTYPE_PTOMB);
+    kv_add(&kv[4], "ab01", 5, VTYPE_UCVAL); /* older than the newest ptomb */
+    kv_add(&kv[5], "ab02", 7, VTYPE_UCVAL);
+    kv_add(&kv[6], "ac01", 1, VTYPE_UCVAL); /* another prefix */
+    kv_end();
+
+    tree.ct_route_map = route_map_create(CN_FANOUT_MAX);
+    ASSERT_NE(NULL, tree.ct_route_map);
+
+    rnode = route_map_insert(tree.ct_route_map, &tn, &ekey, sizeof(ekey));
+    ASSERT_NE(NULL, rnode);
+
+    err = cn_tree_cursor_create(&cur);
+    ASSERT_EQ(0, err);
+
+    err = cn_tree_cursor_read(&cur, &elem, &eof);
+    ASSERT_EQ(0, err);
+    ASSERT_FALSE(eof);
+    ASSERT_EQ(0, cmp("ab02", &elem));
+
+    err = cn_tree_cursor_read(&cur, &elem, &eof);
+    ASSERT_EQ(0, err);
+    ASSERT_FALSE(eof);
+    ASSERT_EQ(0, cmp("ac01", &elem));
+
+    err = cn_tree_cursor_read(&cur, &elem, &eof);
+    ASSERT_EQ(0, err);
+    ASSERT_TRUE(eof);
+
+    cn_tree_cursor_destroy(&cur);
+
+    route_map_delete(tree.ct_route_map, rnode);
+    route_map_destroy(tree.ct_route_map);
+}
+
 /* A kvset that ends with an error must not look like one that ends. */
 MTF_DEFINE_UTEST_PREPOST(cn_tree_cursor_test, read_error, pre_test, post_test)
 {

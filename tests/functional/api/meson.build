@@ -7,6 +7,7 @@ tests = {
     'cursor_api_test': {},
     'cursor_concurrency_test': {},
     'cursor_reuse_test': {},
+    'cursor_view_test': {},
     'error_api_test': {},
     'hse_api_test': {},
     'io_uring_test': {

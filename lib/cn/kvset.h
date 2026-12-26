@@ -285,6 +285,7 @@ kvset_kblk_start(struct kvset *kvset, const void *key, int len, bool reverse);
  * @res:    (output) one of NOT_FOUND, FOUND_VAL, or FOUND_TMB (tombstone)
  * @vref:   (output) reference to the value, valid as long as the kvset is
  */
+/* MTF_MOCK */
 merr_t
 kvset_lookup_vref(
     struct kvset *kvset,
@@ -300,6 +301,7 @@ kvset_lookup_vref(
  * @vref:   reference to the value
  * @vbuf:   (output) value
  */
+/* MTF_MOCK */
 merr_t
 kvset_lookup_val(struct kvset *kvset, struct kvs_vtuple_ref *vref, struct kvs_buf *vbuf);
 

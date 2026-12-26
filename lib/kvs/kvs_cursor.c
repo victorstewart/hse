@@ -168,12 +168,14 @@ struct kvs_cursor_impl {
     struct key_obj *           kci_last;
     uint8_t *                       kci_last_kbuf;
     uint32_t                        kci_last_klen;
+    uint8_t *                       kci_past_kbuf; /* kci_last once the binheap is past it */
 
     uint32_t kci_eof : 1;
     uint32_t kci_need_toss : 1;
     uint32_t kci_need_seek : 1;
     uint32_t kci_reverse : 1;
     uint32_t kci_ptomb_set : 1;
+    uint32_t kci_need_pop : 1; /* kci_elem_last is on top of the binheap */
 
     uint32_t kci_pfxlen;
     merr_t kci_err; /* bad cursor, must destroy */
@@ -681,6 +683,7 @@ kvs_cursor_alloc(struct ikvs *kvs, const void *prefix, size_t pfx_len, bool reve
     cur->kci_prefix = cur->kci_buf + HSE_KVS_KEY_LEN_MAX + HSE_KVS_VALUE_LEN_MAX;
     cur->kci_last_kbuf = cur->kci_prefix + HSE_KVS_KEY_LEN_MAX;
     cur->kci_limit = cur->kci_last_kbuf + HSE_KVS_KEY_LEN_MAX;
+    cur->kci_past_kbuf = cur->kci_limit + HSE_KVS_KEY_LEN_MAX;
 
     if (prefix)
         memcpy(cur->kci_prefix, prefix, pfx_len);
@@ -701,7 +704,8 @@ kvs_cursor_alloc(struct ikvs *kvs, const void *prefix, size_t pfx_len, bool reve
 void
 kvs_cursor_free(struct hse_kvs_cursor *cursor)
 {
-    if (cursor->kc_err)
+    /* Do not let another cursor inherit the error. */
+    if (cursor->kc_err || cursor_h2r(cursor)->kci_err)
         kvs_cursor_destroy(cursor);
     else
         ikvs_cursor_save(cursor_h2r(cursor));
@@ -1000,21 +1004,66 @@ ikvs_cursor_should_drop(struct kvs_cursor_element *item, struct kvs_cursor_eleme
     return true;
 }
 
+/* Go past the last element and the older versions of its key.
+ *
+ * Do this only when the next element is needed.  The cn cursor may enter another node, whereupon
+ * it no longer holds the kvsets of the last one.  If a compaction has replaced them, then the last
+ * key and its value are gone.  Hence copy the key.
+ */
+static void
+ikvs_cursor_advance(struct kvs_cursor_impl *cursor)
+{
+    const bool is_ptomb = HSE_CORE_IS_PTOMB(cursor->kci_elem_last.kce_vt.vt_data);
+    struct kvs_cursor_element *item, *popme;
+    uint klen;
+
+    key_obj_copy(cursor->kci_past_kbuf, HSE_KVS_KEY_LEN_MAX, &klen, cursor->kci_last);
+    key2kobj(&cursor->kci_last_kobj, cursor->kci_past_kbuf, klen);
+
+    bin_heap_pop(cursor->kci_bh, (void **)&popme);
+    cursor->kci_need_pop = 0;
+
+    if (is_ptomb)
+        return;
+
+    /* drop dups */
+    while (bin_heap_peek(cursor->kci_bh, (void **)&item)) {
+        if (key_obj_cmp(&item->kce_kobj, cursor->kci_last))
+            break; /* not a dup */
+
+        /* The key equals the prefix of an older ptomb, which must hide the keys that follow. */
+        if (HSE_CORE_IS_PTOMB(item->kce_vt.vt_data) && !cursor->kci_ptomb_set) {
+            cursor->kci_ptomb = *item;
+            cursor->kci_ptomb_set = 1;
+        }
+
+        bin_heap_pop(cursor->kci_bh, (void **)&popme);
+    }
+}
+
 merr_t
 ikvs_cursor_replenish(struct kvs_cursor_impl *cursor)
 {
     bool is_ptomb, is_tomb;
-    merr_t err = 0;
-    struct kvs_cursor_element *item, *popme;
+    merr_t err;
+    struct kvs_cursor_element *item;
 
     if (cursor->kci_eof)
         return 0;
 
     do {
+        if (cursor->kci_need_pop)
+            ikvs_cursor_advance(cursor);
+
+        /* The binheap can't tell an error from the end of the cn cursor. */
+        err = cn_cursor_err(cursor->kci_cncur);
+        if (ev(err))
+            return err;
+
         cursor->kci_eof = !bin_heap_peek(cursor->kci_bh, (void **)&item);
 
         if (cursor->kci_eof)
-            goto out;
+            return 0;
 
         cursor->kci_elem_last = *item;
         cursor->kci_last_kobj = item->kce_kobj;
@@ -1024,8 +1073,7 @@ ikvs_cursor_replenish(struct kvs_cursor_impl *cursor)
         is_tomb = HSE_CORE_IS_TOMB(item->kce_vt.vt_data);
         is_ptomb = HSE_CORE_IS_PTOMB(item->kce_vt.vt_data);
 
-        /* discard current kv-tuple */
-        bin_heap_pop(cursor->kci_bh, (void **)&popme);
+        cursor->kci_need_pop = 1;
 
         if (cursor->kci_ptomb_set) {
             int rc;
@@ -1044,19 +1092,10 @@ ikvs_cursor_replenish(struct kvs_cursor_impl *cursor)
         if (is_ptomb) {
             cursor->kci_ptomb = cursor->kci_elem_last;
             cursor->kci_ptomb_set = 1;
-        } else {
-            /* drop dups */
-            while (bin_heap_peek(cursor->kci_bh, (void **)&item)) {
-                if (key_obj_cmp(&item->kce_kobj, cursor->kci_last))
-                    break; /* not a dup */
-
-                bin_heap_pop(cursor->kci_bh, (void **)&popme);
-            }
         }
     } while (is_ptomb || is_tomb);
 
-out:
-    return err;
+    return 0;
 }
 
 static merr_t
@@ -1068,6 +1107,7 @@ ikvs_cursor_seek(struct kvs_cursor_impl *cursor, const void *key, size_t klen)
     int cnt;
 
     cursor->kci_eof = 0;
+    cursor->kci_need_pop = 0;
 
     err = c0_cursor_seek(cursor->kci_c0cur, key, klen, filt);
     if (ev(err))
@@ -1201,8 +1241,13 @@ kvs_cursor_read(struct hse_kvs_cursor *handle, unsigned int flags, bool *eofp)
             return cursor->kci_err;
 
         *eofp = cursor->kci_eof;
-        if (*eofp)
+        if (*eofp) {
+            /* The last key that was read doesn't exist any more.  Don't return it again if it
+             * exists after the next update.
+             */
+            cursor->kci_need_toss = toss;
             return 0;
+        }
 
         /* The need_seek flag is set only if the last operation was either a create or an
          * update.
@@ -1284,8 +1329,8 @@ kvs_cursor_seek(
         return cursor->kci_err;
 
     /* Peek at the next key and optionally copy into kt */
-    ikvs_cursor_replenish(cursor);
-    if (kt && !cursor->kci_eof)
+    cursor->kci_err = ikvs_cursor_replenish(cursor);
+    if (kt && !cursor->kci_eof && !cursor->kci_err)
         kt->kt_data = key_obj_copy(
             cursor->kci_buf, HSE_KVS_KEY_LEN_MAX, (uint *)&kt->kt_len, cursor->kci_last);
     cursor->kci_need_toss = 0;
@@ -1375,7 +1420,7 @@ kvs_curcache_init(void)
 
     sz = sizeof(*kci);
     sz += (HSE_KVS_KEY_LEN_MAX + HSE_KVS_VALUE_LEN_MAX); /* For kci_buf */
-    sz += (HSE_KVS_KEY_LEN_MAX * 3);                     /* For prefix, last_key and limit */
+    sz += (HSE_KVS_KEY_LEN_MAX * 4); /* For prefix, last_key, limit and past_key */
     kvs_cursor_impl_alloc_sz = sz;
 
     ikvs_curcachec = clamp_t(uint, (get_nprocs() / 2), 16, 48);

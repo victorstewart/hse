@@ -26,21 +26,8 @@
 #include "kv_iterator.h"
 #include "kvcompact.h"
 #include "kvset.h"
+#include "ptomb_list.h"
 #include "route.h"
-
-static int
-kv_item_compare(const void *a, const void *b)
-{
-    const struct cn_kv_item *item_a = a;
-    const struct cn_kv_item *item_b = b;
-
-    /* In the event the keys are equal, the bin heap implementation will return
-     * the key from the earliest element source by index. We can use this as a
-     * proxy for the newest key since the element sources are ordered from
-     * newest kvset to oldest kvset.
-     */
-    return key_obj_cmp(&item_a->kobj, &item_b->kobj);
-}
 
 /*
  * [HSE_REVISIT] direct read path allocates buffer. Performing direct reads into the buffer
@@ -90,17 +77,17 @@ cn_kvcompact(struct cn_compaction_work *w)
     struct key_obj prev_kobj = { 0 };
 
     uint vlen, complen, omlen, direct_read_len;
-    uint curr_klen HSE_MAYBE_UNUSED;
     uint32_t bufsz = 0;
     void *buf = NULL;
     merr_t err;
 
-    uint64_t seq, emitted_seq = 0, emitted_seq_pt = 0;
+    uint64_t seq, emitted_seq = 0;
     bool emitted_val = false, bg_val = false;
 
+    /* Values that are older than pt_seq can be dropped if they have this prefix. */
+    struct ptomb_list ptombs = { 0 };
     struct key_obj pt_kobj = { 0 };
     uint64_t pt_seq = 0;
-    bool pt_set = false;
 
     uint64_t tstart, tprog = 0;
     uint64_t dbg_prev_seq = 0;
@@ -120,7 +107,7 @@ cn_kvcompact(struct cn_compaction_work *w)
     if (!bh_sources)
         return merr(ENOMEM);
 
-    err = bin_heap_create(w->cw_kvset_cnt, kv_item_compare, &bh);
+    err = bin_heap_create(w->cw_kvset_cnt, cn_kv_item_compare, &bh);
     if (err)
         goto out;
 
@@ -173,13 +160,38 @@ cn_kvcompact(struct cn_compaction_work *w)
         uint idx = curr->src->es_sort;
         struct kv_iterator *iter = kvset_cursor_es_h2r(curr->src);
 
-        curr_klen = key_obj_len(&curr->kobj);
+        if (atomic_read(w->cw_cancel_request)) {
+            err = merr(ESHUTDOWN);
+            goto out;
+        }
+
+        if (tprog) {
+            uint64_t now = jiffies;
+
+            if (now - tprog > w->cw_prog_interval) {
+                tprog = now;
+                w->cw_progress(w);
+            }
+        }
+
+        if (curr->vctx.is_ptomb) {
+            assert(new_key);
+            pt_kobj = curr->kobj;
+
+            err = ptomb_list_merge(&ptombs, w, bldr, bh, &curr, &more, &pt_seq);
+            if (err)
+                goto out;
+
+            continue;
+        }
 
         if (new_key) {
+            if (pt_seq && key_obj_cmp_prefix(&pt_kobj, &curr->kobj) != 0)
+                pt_seq = 0;
+
             bg_val = false;
             emitted_val = false;
             emitted_seq = 0;
-            emitted_seq_pt = 0;
 
             dbg_prev_seq = 0;
             dbg_prev_idx = 0;
@@ -231,28 +243,16 @@ cn_kvcompact(struct cn_compaction_work *w)
                 seqno_errcnt++;
             }
 
-            assert(!HSE_CORE_IS_PTOMB(vdata) || !w->cw_pfx_len || w->cw_pfx_len == curr_klen);
+            assert(!HSE_CORE_IS_PTOMB(vdata));
             dbg_nvals_this_key++;
             dbg_prev_seq = seq;
 
             bg_val = (seq <= w->cw_horizon);
 
-            if (bg_val && pt_set && w->cw_horizon >= pt_seq && pt_seq > seq)
+            if (bg_val && pt_seq > seq)
                 break; /* drop val if it and pt are beyond horizon */
 
-            /* Set ptomb context irrespective of bg_val for tombstone propagation */
-            if (HSE_CORE_IS_PTOMB(vdata)) {
-                pt_set = true;
-                pt_kobj = curr->kobj;
-                pt_seq = seq;
-            }
-
-            if (HSE_CORE_IS_PTOMB(vdata))
-                should_emit = !emitted_seq_pt || seq < emitted_seq_pt;
-            else
-                should_emit = !emitted_seq || seq < emitted_seq;
-
-            should_emit = should_emit || !emitted_val;
+            should_emit = !emitted_val || seq < emitted_seq;
 
             /* Compare seq to emitted_seq to ensure when a key has values in two kvsets with
              * the same sequence number, then only the value from the first kvset is emitted.
@@ -267,10 +267,7 @@ cn_kvcompact(struct cn_compaction_work *w)
 
                 w->cw_stats.ms_val_bytes_out += complen ? complen : vlen;
                 emitted_val = true;
-                if (HSE_CORE_IS_PTOMB(vdata))
-                    emitted_seq_pt = seq;
-                else
-                    emitted_seq = seq;
+                emitted_seq = seq;
             } else {
                 /* The same key can appear in two input kvsets with overlapping sequence
                  * numbers. The following assertions verify that we aren't here for other
@@ -280,12 +277,6 @@ cn_kvcompact(struct cn_compaction_work *w)
                 assert(seq == emitted_seq);
                 if (seq > emitted_seq)
                     seqno_errcnt++;
-
-                /* Two ptombs can have the same seqno only if they are part of a txn. But if
-                 * that is the case, those ptombs will never be dups. So, there can never be
-                 * duplicate ptombs with the same seqno.
-                 */
-                assert(vdata != HSE_CORE_TOMB_PFX);
             }
         }
 
@@ -322,8 +313,6 @@ cn_kvcompact(struct cn_compaction_work *w)
                 new_key = false;
                 assert(dbg_prev_idx <= curr->src->es_sort);
                 continue;
-            } else if (pt_set && key_obj_cmp_prefix(&pt_kobj, &curr->kobj) != 0) {
-                pt_set = false; /* cached ptomb key is no longer valid */
             }
         }
 
@@ -337,20 +326,6 @@ cn_kvcompact(struct cn_compaction_work *w)
         }
 
         new_key = true;
-
-        if (tprog) {
-            uint64_t now = jiffies;
-
-            if (now - tprog > w->cw_prog_interval) {
-                tprog = now;
-                w->cw_progress(w);
-            }
-        }
-
-        if (atomic_read(w->cw_cancel_request)) {
-            err = merr(ESHUTDOWN);
-            goto out;
-        }
     }
 
     err = kvset_builder_get_mblocks(bldr, &w->cw_outv[0]);
@@ -360,6 +335,7 @@ cn_kvcompact(struct cn_compaction_work *w)
 out:
     kvset_builder_destroy(bldr);
     bin_heap_destroy(bh);
+    ptomb_list_free(&ptombs);
     free(bh_sources);
     free(buf);
 
