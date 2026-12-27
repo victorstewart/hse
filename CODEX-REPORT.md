@@ -55,3 +55,10 @@ The index arithmetic is a check of the test inputs only. Neither the 101 unit no
 ## Open risks
 
 Keep the agreed verification window and table fallback for now. A damaged table can also hide a deliberately spoiled checksum, so the combination needs a separate policy for preserving loss markers. The descriptor stores page counts in 16 bits (`lib/cn/kvs_mblk_desc.h:81–82`) and checks narrowing with assertions (`kvs_mblk_desc.c:93–104`). Check large configured blocks separately before relying on the maximum-size arithmetic test as end-to-end coverage.
+
+## Second reading
+
+A fresh reviewer identified two coverage gaps introduced in the tests on 2026-12-27. Both are addressed in `3ab07b60`, the last implementation commit.
+
+- `ef016119` corrupted a root input. A separate test now takes a live leaf block address under the tree lock after compaction, alters the closed fixture and requires a leaf pause plus successful write and sync on the affected open handle. The root case remains.
+- `a85adf17` could interrupt an idle scheduler. WAL sync need not create a merge input (`lib/kvdb/ikvdb.c:3049–3052`), and a request sets the active flag immediately. Compatibility and merge tests now sync without WAL to force ingests. Merge interruptions require both active status and a named compaction worker (`lib/cn/csched_sp3.c:1541,1675–1677`). The 25 WAL write and 25 merge interruptions use separate stores. These observations narrow the timing window but still cannot guarantee a specific instruction at kill time. The same Python syntax and diff checks above passed again. No execution of either test.
