@@ -458,17 +458,22 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error_each, test_pre, test_po
     struct hse_kvs *kvs;
     hse_err_t err;
 
-    kvdb_make(lcl_ti);
-    for (int i = 0; i < 2; i++) {
-        kvdb = kvdb_open(lcl_ti, true, true, &kvs);
-        ASSERT_NE(NULL, kvdb);
-        update(lcl_ti, kvs, KEYC / 20, false);
-        err = hse_kvdb_close(kvdb);
-        ASSERT_EQ(0, hse_err_to_errno(err));
-    }
-
     for (fault_nr = 0, atomic_store(&fault_hit, true); fault_hit; fault_nr++) {
         ASSERT_LT(fault_nr, 200);
+
+        /* A retried read can succeed and consume both inputs. Give each
+         * fault position the same two ingests, even after a successful merge.
+         */
+        memset(genv, 0, sizeof(genv));
+        gen = 0;
+        kvdb_make(lcl_ti);
+        for (int i = 0; i < 2; i++) {
+            kvdb = kvdb_open(lcl_ti, true, true, &kvs);
+            ASSERT_NE(NULL, kvdb);
+            update(lcl_ti, kvs, KEYC / 20, false);
+            err = hse_kvdb_close(kvdb);
+            ASSERT_EQ(0, hse_err_to_errno(err));
+        }
 
         /* The compaction can start before the open returns. */
         full_compact = true;
@@ -486,11 +491,10 @@ MTF_DEFINE_UTEST_PREPOST(io_uring_test, compaction_error_each, test_pre, test_po
         verify(lcl_ti, kvs);
         err = hse_kvdb_close(kvdb);
         ASSERT_EQ(0, hse_err_to_errno(err));
+        err = hse_kvdb_drop(mtf_kvdb_home);
+        ASSERT_EQ(0, hse_err_to_errno(err));
     }
     ASSERT_GT(fault_nr, 10);
-
-    err = hse_kvdb_drop(mtf_kvdb_home);
-    ASSERT_EQ(0, hse_err_to_errno(err));
 }
 
 /* The WAL writes zeroes ahead of the records on another thread, one mebibyte at a time. */

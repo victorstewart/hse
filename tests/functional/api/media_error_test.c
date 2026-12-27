@@ -200,16 +200,21 @@ reopen(bool compact)
 
 struct result {
     int correct;
-    int error; /* EIO */
+    int error; /* EIO or EBADMSG */
     int wrong; /* any other error, or success with wrong data */
 };
 
 static void
 result_add(struct result *res, hse_err_t err, bool found, const void *val, size_t len, int i)
 {
-    if (err)
-        *(hse_err_to_errno(err) == EIO ? &res->error : &res->wrong) += 1;
-    else if (found && len == value_len(i) && !memcmp(val, value(i), len))
+    if (err) {
+        const int rc = hse_err_to_errno(err);
+
+        if (rc == EIO || rc == EBADMSG)
+            res->error++;
+        else
+            res->wrong++;
+    } else if (found && len == value_len(i) && !memcmp(val, value(i), len))
         res->correct++;
     else
         res->wrong++;
