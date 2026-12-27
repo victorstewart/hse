@@ -93,6 +93,15 @@ enum hse_mclass {
 #define HSE_MCLASS_STAGING_NAME  "staging"  /**< Staging media class name. */
 #define HSE_MCLASS_PMEM_NAME     "pmem"     /**< PMEM media class name. */
 
+/** @brief Damage reports since this KVDB was opened. */
+struct hse_kvdb_damage_info {
+    uint64_t checksum;   /**< Data differed from what was written. */
+    uint64_t unreadable; /**< The media could not read the page. */
+    uint64_t table;      /**< A page of checksums was damaged. */
+    uint64_t lost;       /**< A page stands for a previously lost value. */
+    uint64_t memory;     /**< Only the copy in memory was damaged. */
+};
+
 /** @struct hse_mclass_info
  * @brief Media class information.
  */

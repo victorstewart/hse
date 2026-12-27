@@ -28,6 +28,7 @@ damage_init(struct damage *dm)
 {
     mutex_init(&dm->dm_lock);
     atomic_set(&dm->dm_pagec, 0);
+    atomic_set(&dm->dm_reportc, 0);
     dm->dm_next = 0;
 
     for (int i = 0; i < MPOOL_DAMAGE_COUNT; i++)
@@ -61,6 +62,7 @@ mpool_damage_report(struct mpool *mp, uint64_t mbid, uint32_t pg, enum mpool_dam
     struct damage *dm = mpool_damage_handle(mp);
     struct damaged_page *dp = NULL;
     bool isnew = true;
+    uint64_t reports;
 
     INVARIANT(damage < MPOOL_DAMAGE_COUNT);
 
@@ -92,7 +94,9 @@ mpool_damage_report(struct mpool *mp, uint64_t mbid, uint32_t pg, enum mpool_dam
         return;
 
     atomic_inc(&dm->dm_countv[damage]);
-    log_err("mblock 0x%lx page %u is damaged: %s", (ulong)mbid, pg, damage_text[damage]);
+    reports = atomic_inc_return(&dm->dm_reportc);
+    if (reports <= 100 || reports % 1024 == 0)
+        log_err("mblock 0x%lx page %u is damaged: %s", (ulong)mbid, pg, damage_text[damage]);
 }
 
 bool

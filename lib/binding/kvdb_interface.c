@@ -906,6 +906,16 @@ hse_kvdb_kvs_names_free(struct hse_kvdb *handle, char **namev)
 }
 
 hse_err_t
+hse_kvdb_damage_get(struct hse_kvdb *handle, struct hse_kvdb_damage_info *info)
+{
+    if (!handle || !info)
+        return merr(EINVAL);
+
+    ikvdb_damage_get((struct ikvdb *)handle, info);
+    return 0;
+}
+
+hse_err_t
 hse_kvdb_mclass_info_get(
     struct hse_kvdb * const handle,
     const enum hse_mclass mclass,

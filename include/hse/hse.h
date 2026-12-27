@@ -297,6 +297,21 @@ hse_kvdb_kvs_names_get(struct hse_kvdb *kvdb, size_t *namec, char ***namev);
 void
 hse_kvdb_kvs_names_free(struct hse_kvdb *kvdb, char **namev);
 
+/** @brief Get damage counters since the KVDB was opened.
+ *
+ * @note This function is thread safe. Counters are sampled independently.
+ * Repeated reports for the same media page are suppressed while the page is
+ * in the damage registry. Memory errors count on each observation.
+ *
+ * @param kvdb: Open KVDB handle.
+ * @param[out] info: Damage counters.
+ *
+ * @returns Error status.
+ * @retval EINVAL: if either argument is NULL.
+ */
+hse_err_t
+hse_kvdb_damage_get(struct hse_kvdb *kvdb, struct hse_kvdb_damage_info *info);
+
 /** @brief Get media class information from a KVDB.
  *
  * @note This function is thread safe.

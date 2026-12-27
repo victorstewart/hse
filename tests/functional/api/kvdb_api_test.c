@@ -201,6 +201,16 @@ MTF_DEFINE_UTEST(kvdb_api_test, kvs_name_success)
     ASSERT_EQ(0, hse_err_to_errno(err));
 }
 
+MTF_DEFINE_UTEST(kvdb_api_test, damage_get)
+{
+    struct hse_kvdb_damage_info info = { 1, 1, 1, 1, 1 };
+
+    ASSERT_EQ(EINVAL, hse_err_to_errno(hse_kvdb_damage_get(NULL, &info)));
+    ASSERT_EQ(EINVAL, hse_err_to_errno(hse_kvdb_damage_get(kvdb_handle, NULL)));
+    ASSERT_EQ(0, hse_kvdb_damage_get(kvdb_handle, &info));
+    ASSERT_EQ(0, info.checksum | info.unreadable | info.table | info.lost | info.memory);
+}
+
 MTF_DEFINE_UTEST(kvdb_api_test, mclass_info_null_kvdb)
 {
     hse_err_t err;

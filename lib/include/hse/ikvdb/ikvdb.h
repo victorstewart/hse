@@ -29,6 +29,7 @@ struct kvdb_cparams;
 struct kvs_rparams;
 struct kvs_cparams;
 struct hse_kvdb_opspec;
+struct hse_kvdb_damage_info;
 struct hse_kvs_cursor;
 struct mpool;
 struct c0sk;
@@ -103,6 +104,9 @@ ikvdb_drop(const char *kvdb_home);
  */
 merr_t
 ikvdb_mclass_info_get(struct ikvdb *kvdb, enum hse_mclass mclass, struct hse_mclass_info *info);
+
+void
+ikvdb_damage_get(struct ikvdb *kvdb, struct hse_kvdb_damage_info *info);
 
 /** @brief Check if a media class is configured for a KVDB.
  *

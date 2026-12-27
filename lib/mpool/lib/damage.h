@@ -33,6 +33,7 @@ struct damaged_page {
  * @dm_lock:   protects @dm_pagev and @dm_next
  * @dm_pagec:  number of valid entries in @dm_pagev
  * @dm_next:   the entry to replace once all are in use
+ * @dm_reportc: combined report count for log sampling
  * @dm_countv: indexed by enum mpool_damage
  * @dm_pagev:  the latest damaged pages
  */
@@ -40,6 +41,7 @@ struct damage {
     struct mutex dm_lock;
     atomic_uint dm_pagec;
     uint32_t dm_next;
+    atomic_ulong dm_reportc;
     atomic_ulong dm_countv[MPOOL_DAMAGE_COUNT];
     struct damaged_page dm_pagev[DAMAGE_PAGES_MAX];
 };

@@ -54,6 +54,7 @@
 #include <hse/ikvdb/throttle_perfc.h>
 #include <hse/ikvdb/wal.h>
 #include <hse/mpool/mpool.h>
+#include <hse/mpool/mpool_damage.h>
 #include <hse/pidfile/pidfile.h>
 #include <hse/util/alloc.h>
 #include <hse/util/assert.h>
@@ -648,6 +649,20 @@ ikvdb_drop(const char * const kvdb_home)
         return err;
 
     return err;
+}
+
+void
+ikvdb_damage_get(struct ikvdb *kvdb, struct hse_kvdb_damage_info *info)
+{
+    struct ikvdb_impl *self = ikvdb_h2r(kvdb);
+    uint64_t countv[MPOOL_DAMAGE_COUNT];
+
+    mpool_damage_count(self->ikdb_mp, countv);
+    info->checksum = countv[MPOOL_DAMAGE_CHECKSUM];
+    info->unreadable = countv[MPOOL_DAMAGE_UNREADABLE];
+    info->table = countv[MPOOL_DAMAGE_TABLE];
+    info->lost = countv[MPOOL_DAMAGE_LOST];
+    info->memory = countv[MPOOL_DAMAGE_MEMORY];
 }
 
 merr_t
