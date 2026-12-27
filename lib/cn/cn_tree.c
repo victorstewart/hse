@@ -2361,6 +2361,17 @@ done:
     free(kvsets);
 }
 
+/* These jobs leave all inputs in place on read failure. A spill must
+ * still stop the database if it cannot advance the spill generation.
+ */
+static bool
+cn_comp_local_damage(const struct cn_compaction_work *w)
+{
+    return merr_errno(w->cw_err) == EBADMSG &&
+           (w->cw_action == CN_ACTION_COMPACT_K || w->cw_action == CN_ACTION_COMPACT_KV ||
+            w->cw_action == CN_ACTION_SPLIT);
+}
+
 /**
  * cn_comp_cleanup() - cleanup after compaction operation
  * See section comment for more info.
@@ -2396,6 +2407,9 @@ cn_comp_cleanup(struct cn_compaction_work *w)
             /* unmark input kvsets */
 
             rmlock_wlock(&tree->ct_lock);
+            if (cn_comp_local_damage(w))
+                w->cw_node->tn_damage_until_ns = get_time_ns() + 600 * NSEC_PER_SEC;
+
             if (w->cw_action == CN_ACTION_ZSPILL) {
                 struct kvset_list_entry *le;
 
@@ -3010,7 +3024,7 @@ cn_comp_compact(struct cn_compaction_work *w)
 
     w->cw_err = cn_tree_prepare_compaction(w);
     if (w->cw_err) {
-        if (merr_errno(w->cw_err) != ESHUTDOWN)
+        if (merr_errno(w->cw_err) != ESHUTDOWN && !cn_comp_local_damage(w))
             kvdb_health_error(hp, w->cw_err);
         return;
     }
@@ -3062,9 +3076,9 @@ cn_comp_compact(struct cn_compaction_work *w)
     if (w->cw_canceled) {
         w->cw_err = err ? err : merr(ESHUTDOWN);
     } else {
-        if (err)
-            kvdb_health_error(hp, err);
         w->cw_err = err;
+        if (err && !cn_comp_local_damage(w))
+            kvdb_health_error(hp, err);
     }
 }
 

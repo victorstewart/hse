@@ -113,7 +113,8 @@ __wrap_kvset_iter_create(
 }
 
 /* Stop before the next split, so that a cursor can be created that reads what is split. */
-static atomic_bool split_stop, split_waits;
+static atomic_bool split_stop, split_waits, split_damage;
+static atomic_uint failed_splits;
 
 merr_t
 __real_cn_split(struct cn_compaction_work *w);
@@ -124,6 +125,11 @@ __wrap_cn_split(struct cn_compaction_work *w);
 merr_t
 __wrap_cn_split(struct cn_compaction_work *w)
 {
+    if (split_damage) {
+        atomic_fetch_add(&failed_splits, 1);
+        return merr(EBADMSG);
+    }
+
     if (split_stop) {
         split_waits = true;
         while (split_stop)
@@ -185,7 +191,8 @@ setup(const size_t paramc, const char * const *paramv)
 
     slow = false;
     iters_left = -1;
-    split_stop = split_waits = false;
+    split_stop = split_waits = split_damage = false;
+    failed_splits = 0;
 
     err = fxt_kvdb_setup(mtf_kvdb_home, NELEM(kvdb_paramv), kvdb_paramv, 0, NULL, &kvdb);
     if (!err)
@@ -430,6 +437,45 @@ MTF_DEFINE_UTEST_PREPOST(node_test, cursor_leaves_node, test_pre, test_post)
         err = hse_kvs_cursor_destroy(cursor);
         ASSERT_EQ(0, err);
     }
+}
+
+/* Inject a damaged key at the split boundary. The leaf remains readable,
+ * and a new ingest must not immediately put the failed split back to work.
+ */
+MTF_DEFINE_UTEST_PREPOST(node_test, damaged_split, test_pre, test_post)
+{
+    bool paused = false;
+
+    split_damage = true;
+    ASSERT_EQ(1, leaves_split(KEYC * VLEN / 2));
+    ASSERT_TRUE(put_all(1));
+    for (int i = 0; i < 20000 && !paused; i++) {
+        struct cn_tree_node *tn;
+        void *lock;
+
+        rmlock_rlock(&tree->ct_lock, &lock);
+        cn_tree_foreach_leaf(tn, tree)
+            paused |= tn->tn_damage_until_ns != 0;
+        rmlock_runlock(lock);
+        if (!failed_splits && i % 1000 == 999) {
+            leaves_split(KEYC * VLEN / 2);
+            ASSERT_EQ(0, hse_kvs_delete(kvs, 0, NULL, "none", 4));
+            ASSERT_EQ(0, hse_kvdb_sync(kvdb, 0));
+        }
+        usleep(1000);
+    }
+    ASSERT_TRUE(paused);
+    for (int round = 1; round <= 2; round++) {
+        struct hse_kvs_cursor *cursor;
+
+        if (round == 2)
+            ASSERT_TRUE(put_all(round));
+        ASSERT_EQ(0, hse_kvs_cursor_create(kvs, 0, NULL, NULL, 0, &cursor));
+        for (int i = 0; i <= KEYC; i++)
+            ASSERT_TRUE(read_check(cursor, round, i));
+        ASSERT_EQ(0, hse_kvs_cursor_destroy(cursor));
+    }
+    ASSERT_EQ(1, atomic_load(&failed_splits));
 }
 
 MTF_DEFINE_UTEST_PREPOST(node_test, split_under_cursor_forward, test_pre, test_post)

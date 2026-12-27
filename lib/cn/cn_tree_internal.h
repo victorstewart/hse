@@ -141,6 +141,7 @@ struct cn_tree {
  * @tn_nodeid:       0 if root node, otherwise unique within the kvdb
  * @tn_tree:         ptr to tree struct
  * @tn_split_size:   size in bytes at which the node should split
+ * @tn_damage_until_ns: leaf maintenance resumes after this time (ct_lock)
  * @tn_split_ns:     time beyond which a node may split again
  * @tn_readers:      non-zero if there have been readers in the node recently
  * @tn_hlog:         hyperloglog structure
@@ -157,6 +158,7 @@ struct cn_tree_node {
     struct list_head tn_link;
     size_t tn_split_size;
     uint64_t tn_split_ns;
+    uint64_t tn_damage_until_ns;
     atomic_uint tn_readers;
 
     struct list_head tn_kvset_list HSE_L1D_ALIGNED;

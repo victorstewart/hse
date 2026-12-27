@@ -998,7 +998,10 @@ sp3_work(
      */
     rmlock_rlock(&tree->ct_lock, &lock);
 
-    if (tree->rp->cn_maint_disable && !tn->tn_ss_splitting && !tn->tn_ss_joining)
+    /* A promised split or join has spills waiting for it. */
+    if (!tn->tn_ss_splitting && !tn->tn_ss_joining &&
+        (tree->rp->cn_maint_disable ||
+         (!cn_node_isroot(tn) && jclock_ns < tn->tn_damage_until_ns)))
         goto locked_nowork;
 
     if (cn_node_isroot(tn)) {

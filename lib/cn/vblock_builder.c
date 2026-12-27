@@ -301,8 +301,12 @@ vblock_finish(struct vblock_builder *bld, const struct key_obj *max_kobj)
         bld->tot_vlen += (bld->wbuf_len - VBLOCK_FOOTER_LEN);
     bld->wbuf_len = buflen;
 
-    for (uint i = 0; i < bld->lostc && !err; i++)
+    for (uint i = 0; i < bld->lostc && !err; i++) {
         err = mpool_mblock_spoil(bld->mp, bld->blkid, bld->lostv[i].pg, bld->lostv[i].cnt);
+        /* Without checksums a lost value cannot safely be rewritten. */
+        if (merr_errno(err) == ENOTSUP)
+            err = merr(EBADMSG);
+    }
     bld->lostc = 0;
 
     bld->blkid = 0;
