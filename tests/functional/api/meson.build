@@ -8,6 +8,9 @@ tests = {
     'cursor_concurrency_test': {},
     'cursor_reuse_test': {},
     'cursor_view_test': {},
+    'damage_test': {
+        'include_directories': include_directories('../../../lib'),
+    },
     'error_api_test': {},
     'hse_api_test': {},
     'io_uring_test': {

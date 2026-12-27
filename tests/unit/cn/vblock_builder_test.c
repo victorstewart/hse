@@ -248,6 +248,93 @@ MTF_DEFINE_UTEST_PRE(test, t_vbb_finish_exact, test_setup)
     vbb_destroy(vbb);
 }
 
+static struct {
+    uint64_t id;
+    uint32_t page, count, calls;
+} spoiled;
+
+static merr_t
+record_spoil(struct mpool *mp, uint64_t id, uint32_t page, uint32_t count)
+{
+    spoiled.calls++;
+    spoiled.id = id;
+    spoiled.page = page;
+    spoiled.count = count;
+    return 0;
+}
+
+/* A lost value spans two private pages. Try it both inside the vblock
+ * and right against its footer, forcing the next value into a new block.
+ */
+MTF_DEFINE_UTEST_PRE(test, t_vbb_add_lost, test_setup)
+{
+    const char before[] = "preceding value", after[] = "following value";
+    const char zeros[2 * PAGE_SIZE] = { 0 };
+    char data[sizeof(zeros)];
+
+    MOCK_SET_FN(mpool, mpool_mblock_spoil, record_spoil);
+    for (int end = 0; end <= 1; end++) {
+        struct vblock_builder *vbb;
+        struct blk_list blks;
+        uint64_t id, next_id, lost_id;
+        uint idx, off, lost_off, next_off;
+        uint start = end ? VBLOCK_DATA_MAX - 3 * PAGE_SIZE : 0;
+
+        spoiled.calls = 0;
+        ASSERT_EQ(0, vbb_create(VBB_CREATE_ARGS));
+        if (end)
+            ASSERT_EQ(0, fill_exact(lcl_ti, vbb, 3 * PAGE_SIZE, 0));
+        ASSERT_EQ(0, vbb_add_entry(vbb, &max_kobj, before, sizeof(before), &id, &idx, &off));
+        ASSERT_EQ(0, idx);
+        ASSERT_EQ(start, off);
+        ASSERT_EQ(0, vbb_add_lost(vbb, &max_kobj, PAGE_SIZE + 1, &lost_id, &idx, &lost_off));
+        ASSERT_EQ(0, idx);
+        ASSERT_EQ(id, lost_id);
+        ASSERT_EQ(start + PAGE_SIZE, lost_off);
+        ASSERT_EQ(
+            0, vbb_add_entry(vbb, &max_kobj, after, sizeof(after), &next_id, &idx, &next_off));
+        ASSERT_EQ(end, idx);
+        ASSERT_EQ(end ? 0 : 3 * PAGE_SIZE, next_off);
+        ASSERT_EQ(0, vbb_finish(vbb, &blks, &max_kobj));
+        ASSERT_EQ(1 + end, blks.idc);
+        ASSERT_EQ(blks.idv[end], next_id);
+        ASSERT_EQ(1, spoiled.calls);
+        ASSERT_EQ(id, spoiled.id);
+        ASSERT_EQ(lost_off / PAGE_SIZE, spoiled.page);
+        ASSERT_EQ(2, spoiled.count);
+
+        /* Only the last write to each block is retained by mock_mpool. */
+        ASSERT_EQ(0, mpm_mblock_read(id, data, footer_offset(off), sizeof(before)));
+        ASSERT_EQ(0, memcmp(before, data, sizeof(before)));
+        ASSERT_EQ(0, mpm_mblock_read(id, data, footer_offset(lost_off), sizeof(data)));
+        ASSERT_EQ(0, memcmp(zeros, data, sizeof(data)));
+        ASSERT_EQ(0, mpm_mblock_read(next_id, data, next_off, sizeof(after)));
+        ASSERT_EQ(0, memcmp(after, data, sizeof(after)));
+        verify_vblock_footer(lcl_ti, id, footer_offset(end ? VBLOCK_DATA_MAX : 4 * PAGE_SIZE));
+        if (end)
+            verify_vblock_footer(lcl_ti, next_id, PAGE_SIZE);
+        blk_list_free(&blks);
+        vbb_destroy(vbb);
+    }
+}
+
+MTF_DEFINE_UTEST_PRE(test, t_vbb_lost_without_checksums, test_setup)
+{
+    struct vblock_builder *vbb;
+    struct blk_list blks;
+    uint64_t id;
+    uint idx, off;
+    merr_t err;
+
+    ASSERT_EQ(0, vbb_create(VBB_CREATE_ARGS));
+    ASSERT_EQ(0, vbb_add_lost(vbb, &max_kobj, 100, &id, &idx, &off));
+    mapi_inject(mapi_idx_mpool_mblock_spoil, merr(ENOTSUP));
+    err = vbb_finish(vbb, &blks, &max_kobj);
+    mapi_inject_unset(mapi_idx_mpool_mblock_spoil);
+    ASSERT_EQ(EBADMSG, merr_errno(err));
+    vbb_destroy(vbb);
+}
+
 /* Test: vbb_add_entry, mblock allocation failure */
 MTF_DEFINE_UTEST_PRE(test, t_vbb_add_entry_fail_mblock_alloc, test_setup)
 {

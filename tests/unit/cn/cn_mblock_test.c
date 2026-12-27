@@ -3,14 +3,24 @@
  * SPDX-FileCopyrightText: Copyright 2015 Micron Technology, Inc.
  */
 
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <sys/mman.h>
+#include <sys/uio.h>
+
 #include <hse/ikvdb/limits.h>
 #include <hse/logging/logging.h>
+#include <hse/mpool/mpool.h>
+#include <hse/mpool/mpool_damage.h>
 #include <hse/util/log2.h>
 #include <hse/util/platform.h>
 
 #include <hse/test/mtf/framework.h>
 
 #include "cn/cn_mblocks.h"
+#include "cn/kvs_mblk_desc.h"
 
 #define KiB (((size_t)1) << 10)
 #define MiB (((size_t)1) << 20)
@@ -77,6 +87,88 @@ runtest(
     })
 
 MTF_BEGIN_UTEST_COLLECTION_PREPOST(test, init, fini);
+
+/* Persist the change so that eviction followed by a direct read sees it too. */
+static void
+damage_page(struct mtf_test_info *lcl_ti, unsigned char *page)
+{
+    ASSERT_EQ(0, mprotect(page, PAGE_SIZE, PROT_READ | PROT_WRITE));
+    page[0] ^= 1;
+    ASSERT_EQ(0, msync(page, PAGE_SIZE, MS_SYNC));
+    ASSERT_EQ(0, mprotect(page, PAGE_SIZE, PROT_READ));
+}
+
+MTF_DEFINE_UTEST(test, mblk_check_mapped_pages)
+{
+    const enum hse_mclass mc = HSE_MCLASS_CAPACITY;
+    struct mpool_cparams cp = { 0 };
+    struct mpool_rparams rp = { 0 };
+    struct mpool_dparams dp = { 0 };
+    unsigned char data[2 * PAGE_SIZE] HSE_ALIGNED(PAGE_SIZE);
+    struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
+    size_t n;
+
+    mpool_cparams_defaults(&cp);
+    n = snprintf(
+        cp.mclass[mc].path, PATH_MAX, "%s/%s", mtf_kvdb_home, MPOOL_CAPACITY_MCLASS_DEFAULT_PATH);
+    ASSERT_LT(n, PATH_MAX);
+    memcpy(rp.mclass[mc].path, cp.mclass[mc].path, n + 1);
+    memcpy(dp.mclass[mc].path, cp.mclass[mc].path, n + 1);
+    ASSERT_EQ(0, mpool_create(mtf_kvdb_home, &cp));
+
+    memset(data, 0x5a, sizeof(data));
+    for (int disabled = 0; disabled <= 1; disabled++) {
+        struct kvs_mblk_desc md;
+        struct mpool *mp;
+        unsigned char *base;
+        uint64_t mbid, counts[MPOOL_DAMAGE_COUNT], before;
+
+        rp.csum_disable = disabled;
+        ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &rp, O_RDWR, &mp));
+        ASSERT_EQ(0, mpool_mblock_alloc(mp, mc, 0, &mbid, NULL));
+        ASSERT_EQ(0, mpool_mblock_write(mp, mbid, &iov, 1));
+        ASSERT_EQ(0, mpool_mblock_commit(mp, mbid));
+        ASSERT_EQ(0, mblk_mmap(mp, mbid, &md));
+        ASSERT_NE(NULL, md.verify);
+        ASSERT_EQ(!disabled, md.verify->mv_tblpgc);
+        base = md.map_base;
+
+        before = jclock_ns;
+        ASSERT_EQ(0, mblk_check(&md, base + PAGE_SIZE - 1, 2));
+        ASSERT_TRUE(mblk_page_is_checked(md.verify, 0));
+        ASSERT_TRUE(mblk_page_is_checked(md.verify, 1));
+        ASSERT_GE(atomic_read(&md.verify->mv_linev[0].vl_expires), before + mblk_verify_ttl);
+        ASSERT_EQ(0, memcmp(data, base, sizeof(data)));
+
+        damage_page(lcl_ti, base + PAGE_SIZE);
+        ASSERT_EQ(0, mblk_check(&md, base + PAGE_SIZE, 1));
+        /* Expire this line without changing the global clock or waiting ten minutes. */
+        atomic_set(&md.verify->mv_linev[0].vl_expires, jclock_ns);
+        ASSERT_FALSE(mblk_page_is_checked(md.verify, 1));
+        ASSERT_EQ(disabled ? 0 : EBADMSG, merr_errno(mblk_check(&md, base + PAGE_SIZE, 1)));
+        ASSERT_EQ(0, mblk_check(&md, base, PAGE_SIZE));
+        ASSERT_EQ(0, memcmp(data, base, PAGE_SIZE));
+        mpool_damage_count(mp, counts);
+        ASSERT_EQ(!disabled, counts[MPOOL_DAMAGE_CHECKSUM]);
+        ASSERT_EQ(0, counts[MPOOL_DAMAGE_TABLE]);
+
+        if (!disabled) {
+            /* Break the first entry. Its page must be reported and the data served. */
+            damage_page(lcl_ti, base + md.verify->mv_tblpg * PAGE_SIZE);
+            atomic_set(&md.verify->mv_linev[0].vl_expires, jclock_ns);
+            ASSERT_EQ(0, mblk_check(&md, base, PAGE_SIZE));
+            ASSERT_EQ(0, memcmp(data, base, PAGE_SIZE));
+            mpool_damage_count(mp, counts);
+            ASSERT_EQ(1, counts[MPOOL_DAMAGE_TABLE]);
+            ASSERT_EQ(1, counts[MPOOL_DAMAGE_CHECKSUM]);
+        }
+
+        ASSERT_EQ(0, mblk_munmap(mp, &md));
+        ASSERT_EQ(0, mpool_mblock_delete(mp, mbid));
+        ASSERT_EQ(0, mpool_close(mp));
+    }
+    ASSERT_EQ(0, mpool_destroy(mtf_kvdb_home, &dp));
+}
 
 MTF_DEFINE_UTEST_PREPOST(test, t_cn_mb_est_typical_kblock, pre, post)
 {

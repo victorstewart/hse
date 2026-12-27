@@ -14,6 +14,7 @@
 
 #include <hse/error/merr.h>
 #include <hse/ikvdb/omf_version.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/mpool/mpool.h>
 #include <hse/util/minmax.h>
 #include <hse/util/page.h>
@@ -1057,6 +1058,103 @@ MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_punch_test, mpool_test_pre, mpool_t
     mpool_destroy(mtf_kvdb_home, &tdparams);
 
     free(wbuf);
+}
+
+MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_spoil_disabled, mpool_test_pre, mpool_test_post)
+{
+    struct mpool_rparams params = trparams;
+    struct mpool *mp;
+    struct mblock_props props;
+    uint64_t mbid;
+    char page[PAGE_SIZE] HSE_ALIGNED(PAGE_SIZE) = { 0 };
+
+    params.csum_disable = true;
+    ASSERT_EQ(0, mpool_create(mtf_kvdb_home, &tcparams));
+    ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &params, O_RDWR, &mp));
+    ASSERT_EQ(0, mpool_mblock_alloc(mp, HSE_MCLASS_CAPACITY, 0, &mbid, NULL));
+    ASSERT_EQ(0, mblock_rw(mp, mbid, page, sizeof(page), 0, true));
+    ASSERT_EQ(ENOTSUP, merr_errno(mpool_mblock_spoil(mp, mbid, 0, 1)));
+    ASSERT_EQ(0, mpool_mblock_commit(mp, mbid));
+    ASSERT_EQ(0, mpool_mblock_props_get(mp, mbid, &props));
+    ASSERT_EQ(MBLOCK_CSUM_NONE, props.mpr_csum.type);
+    ASSERT_EQ(0, mpool_close(mp));
+    mpool_destroy(mtf_kvdb_home, &tdparams);
+}
+
+MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_spoil_clone_punch, mpool_test_pre, mpool_test_post)
+{
+    const uint32_t lost = MBLOCK_CSUM_TBL_PAGES - 1;
+    const uint32_t pages = lost + 5;
+    const size_t len = pages * PAGE_SIZE;
+    struct mpool *mp;
+    uint64_t src, cloneid;
+    char *data;
+
+    ASSERT_EQ(0, mpool_create(mtf_kvdb_home, &tcparams));
+    ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &trparams, O_RDWR, &mp));
+    ASSERT_EQ(0, mpool_mblock_alloc(mp, HSE_MCLASS_CAPACITY, MPOOL_MBLOCK_PREALLOC, &src, NULL));
+    ASSERT_EQ(0, posix_memalign((void **)&data, PAGE_SIZE, len));
+    randomize_buffer(data, len, 131);
+
+    /* A lost value crosses a table page boundary. A clone must preserve its
+     * marker even though both data pages read back as ordinary zeros.
+     */
+    memset(data + lost * PAGE_SIZE, 0, 2 * PAGE_SIZE);
+    ASSERT_EQ(0, mblock_rw(mp, src, data, len, 0, true));
+    ASSERT_EQ(EINVAL, merr_errno(mpool_mblock_spoil(mp, src, pages - 1, 2)));
+    ASSERT_EQ(0, mpool_mblock_spoil(mp, src, lost, 2));
+    ASSERT_EQ(0, mpool_mblock_seal(mp, src));
+    ASSERT_EQ(EINVAL, merr_errno(mpool_mblock_spoil(mp, src, 0, 1)));
+    ASSERT_EQ(0, mpool_mblock_commit(mp, src));
+
+    /* Keep one good page on each side of the marker in the sparse clone. */
+    ASSERT_EQ(0, mpool_mblock_clone(mp, src, (lost - 1) * PAGE_SIZE, 4 * PAGE_SIZE, &cloneid));
+    ASSERT_NE(src, cloneid);
+    ASSERT_EQ(0, mpool_mblock_commit(mp, cloneid));
+    ASSERT_EQ(0, mpool_mblock_punch(mp, src, PAGE_SIZE, PAGE_SIZE));
+    ASSERT_EQ(0, mpool_mblock_punch(mp, src, len - PAGE_SIZE, 0));
+    ASSERT_EQ(0, mpool_close(mp));
+
+    ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &trparams, O_RDWR, &mp));
+    for (int i = 0; i < 2; ++i) {
+        const uint64_t id = i ? cloneid : src;
+        const uint32_t first = i ? lost - 1 : 0;
+        const uint32_t end = i ? lost + 3 : pages - 1;
+        struct mblock_props props;
+        const void *addr;
+        const char *table;
+
+        ASSERT_EQ(0, mpool_mblock_props_get(mp, id, &props));
+        ASSERT_EQ(end * PAGE_SIZE, props.mpr_write_len);
+        ASSERT_EQ(MBLOCK_CSUM_CRC32C, props.mpr_csum.type);
+        ASSERT_EQ(src, props.mpr_csum.seed);
+        ASSERT_EQ(pages, props.mpr_csum.pg);
+        ASSERT_EQ(0, mpool_mblock_mmap(mp, id, &addr));
+        table = (const char *)addr + props.mpr_csum.pg * PAGE_SIZE;
+        for (uint32_t t = 0; t < mblock_csum_tbl_len(pages); ++t)
+            ASSERT_TRUE(mblock_csum_tbl_isvalid(src, t, table + t * PAGE_SIZE));
+
+        for (uint32_t pg = first; pg < end; ++pg) {
+            const char *page = (const char *)addr + pg * PAGE_SIZE;
+            uint32_t expected;
+
+            if (pg == 1) {
+                /* The hole reads as zeros and has no live data to verify. */
+                ASSERT_EQ(0, memcmp(page, data + lost * PAGE_SIZE, PAGE_SIZE));
+                continue;
+            }
+            ASSERT_EQ(0, memcmp(page, data + pg * PAGE_SIZE, PAGE_SIZE));
+            expected = mblock_csum_page(src, pg, page);
+            if (pg == lost || pg == lost + 1)
+                expected = mblock_csum_spoiled(expected);
+            ASSERT_EQ(expected, mblock_csum_get(table, pg));
+        }
+        ASSERT_EQ(0, mpool_mblock_munmap(mp, id));
+    }
+
+    free(data);
+    ASSERT_EQ(0, mpool_close(mp));
+    mpool_destroy(mtf_kvdb_home, &tdparams);
 }
 
 MTF_END_UTEST_COLLECTION(mblock_test);

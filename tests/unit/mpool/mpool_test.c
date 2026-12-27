@@ -6,7 +6,11 @@
 #include <errno.h>
 #include <fcntl.h>
 
+#include <hse/mpool/limits.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/mpool/mpool.h>
+#include <hse/mpool/mpool_damage.h>
+#include <hse/util/base.h>
 
 #include <hse/test/mock/api.h>
 #include <hse/test/mtf/framework.h>
@@ -17,6 +21,70 @@
 #include "mpool_internal.h"
 
 MTF_BEGIN_UTEST_COLLECTION_PRE(mpool_test, mpool_collection_pre)
+
+MTF_DEFINE_UTEST(mpool_test, checksum_table)
+{
+    const uint64_t seed = 17;
+    const uint32_t maxpg = mblock_csum_data_max(MPOOL_MBLOCK_SIZE_MAX) / PAGE_SIZE;
+    const uint32_t cases[] = { 1, 1023, 1024, maxpg };
+    const uint32_t lengths[] = { 1, 1, 2, MPOOL_MBLOCK_SIZE_MAX / PAGE_SIZE / 1024 };
+    uint8_t data[PAGE_SIZE] = { 0 };
+    uint32_t crc = mblock_csum_page(seed, 0, data);
+
+    ASSERT_EQ(MPOOL_MBLOCK_SIZE_MAX, (maxpg + mblock_csum_tbl_len(maxpg)) * PAGE_SIZE);
+    ASSERT_NE(crc, mblock_csum_page(seed + 1, 0, data));
+    ASSERT_NE(crc, mblock_csum_page(seed, 1, data));
+    for (size_t c = 0; c < NELEM(cases); c++) {
+        const uint32_t pages = cases[c], len = mblock_csum_tbl_len(pages);
+        uint8_t *table = calloc(len, PAGE_SIZE);
+
+        ASSERT_NE(NULL, table);
+        ASSERT_EQ(lengths[c], len);
+        for (uint32_t pg = 0; pg < pages; pg++)
+            mblock_csum_set(table, pg, crc ^ pg);
+        for (uint32_t i = 0; i < len; i++) {
+            uint8_t *page = table + i * PAGE_SIZE;
+
+            mblock_csum_tbl_seal(seed, i, page);
+            ASSERT_TRUE(mblock_csum_tbl_isvalid(seed, i, page));
+            ASSERT_FALSE(mblock_csum_tbl_isvalid(seed, i + 1, page));
+            ASSERT_FALSE(mblock_csum_tbl_isvalid(seed + 1, i, page));
+            page[0] ^= 1;
+            ASSERT_FALSE(mblock_csum_tbl_isvalid(seed, i, page));
+            page[0] ^= 1;
+        }
+        for (uint32_t pg = 0; pg < pages; pg++)
+            ASSERT_EQ(crc ^ pg, mblock_csum_get(table, pg));
+        free(table);
+    }
+}
+
+MTF_DEFINE_UTEST_PREPOST(mpool_test, damage_registry, mpool_test_pre, mpool_test_post)
+{
+    struct mpool *mp;
+    uint64_t counts[MPOOL_DAMAGE_COUNT];
+
+    ASSERT_EQ(0, mpool_create(mtf_kvdb_home, &tcparams));
+    ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &trparams, O_RDWR, &mp));
+    for (int kind = 0; kind < MPOOL_DAMAGE_COUNT; kind++) {
+        mpool_damage_report(mp, 1, kind, kind);
+        if (kind != MPOOL_DAMAGE_MEMORY) {
+            mpool_damage_report(mp, 1, kind, kind);
+            ASSERT_TRUE(mpool_damage_is_known(mp, 1, kind));
+        }
+    }
+    mpool_damage_count(mp, counts);
+    for (int kind = 0; kind < MPOOL_DAMAGE_COUNT; kind++)
+        ASSERT_EQ(1, counts[kind]);
+    ASSERT_FALSE(mpool_damage_is_known(mp, 2, 0));
+    ASSERT_EQ(0, mpool_close(mp));
+    ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &trparams, O_RDONLY, &mp));
+    mpool_damage_count(mp, counts);
+    for (int kind = 0; kind < MPOOL_DAMAGE_COUNT; kind++)
+        ASSERT_EQ(0, counts[kind]);
+    ASSERT_EQ(0, mpool_close(mp));
+    ASSERT_EQ(0, mpool_destroy(mtf_kvdb_home, &tdparams));
+}
 
 static merr_t
 mpool_filecnt_test(uint8_t filecnt)

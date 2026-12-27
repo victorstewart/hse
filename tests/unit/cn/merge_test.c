@@ -33,6 +33,7 @@
 #include "cn/kv_iterator.h"
 #include "cn/kvs_mblk_desc.h"
 #include "cn/kvset.h"
+#include "cn/merge_val.h"
 #include "cn/omf.h"
 #include "cn/route.h"
 #include "cn/spill.h"
@@ -1240,6 +1241,91 @@ MTF_DEFINE_UTEST_PRE(spill_test_col, spill_test, test_prehook)
 MTF_DEFINE_UTEST_PRE(spill_test_col, read_errors, test_prehook)
 {
     run_all_errors(lcl_ti);
+}
+
+static struct {
+    uint reads, probes, len;
+    bool lost;
+    merr_t err;
+} damage;
+
+static merr_t
+probe_value(struct kv_iterator *iter, uint vbidx, uint off, uint len, bool *lost)
+{
+    damage.probes++;
+    damage.len = len;
+    *lost = damage.lost;
+    return damage.err;
+}
+
+static merr_t
+read_direct(
+    struct kv_iterator *iter,
+    enum kmd_vtype type,
+    uint vbidx,
+    uint off,
+    void *buf,
+    uint len,
+    uint bufsz)
+{
+    if (++damage.reads == 1)
+        return merr(EBADMSG);
+
+    memset(buf, 0x5a, len);
+    return 0;
+}
+
+MTF_DEFINE_UTEST(spill_test_col, merge_value_damage)
+{
+    struct kv_iterator iter = { 0 };
+    struct kvset_iter_vctx vc = { 0 };
+    struct merge_val mv = { .mv_vdata = "old", .mv_vlen = 4096, .mv_complen = 100 };
+    merr_t err;
+
+    memset(&damage, 0, sizeof(damage));
+    MOCK_SET_FN(kvset, kvset_iter_val_is_lost, probe_value);
+    MOCK_SET_FN(kvset, kvset_iter_next_val_direct, read_direct);
+    mapi_inject(mapi_idx_kvset_iter_val_get, merr(EBADMSG));
+
+    /* A compressed value only occupies its compressed length on media. */
+    damage.lost = true;
+    err = merge_val_get(&iter, &vc, VTYPE_CVAL, 1, 7, 100, &mv);
+    ASSERT_EQ(0, err);
+    ASSERT_EQ(1, damage.probes);
+    ASSERT_EQ(100, damage.len);
+    ASSERT_TRUE(mv.mv_lost);
+    ASSERT_TRUE(mv.mv_vdata == NULL);
+
+    /* A drive-wide failure must stop the merge and preserve the input. */
+    damage.lost = false;
+    damage.err = merr(EIO);
+    mv.mv_complen = 0;
+    err = merge_val_get(&iter, &vc, VTYPE_UCVAL, 1, 7, mv.mv_vlen, &mv);
+    ASSERT_EQ(EIO, merr_errno(err));
+    ASSERT_EQ(mv.mv_vlen, damage.len);
+    ASSERT_FALSE(mv.mv_lost);
+
+    /* Readable probes cannot cause indefinite retries of a failing read. */
+    damage.err = 0;
+    damage.probes = 0;
+    err = merge_val_get(&iter, &vc, VTYPE_UCVAL, 1, 7, mv.mv_vlen, &mv);
+    ASSERT_EQ(EBADMSG, merr_errno(err));
+    ASSERT_EQ(2, damage.probes);
+    ASSERT_FALSE(mv.mv_lost);
+    mapi_inject_unset(mapi_idx_kvset_iter_val_get);
+
+    /* A successful retry of a direct read returns the original bytes. */
+    damage.probes = 0;
+    err = merge_val_get(&iter, &vc, VTYPE_UCVAL, 1, 7, 100, &mv);
+    ASSERT_EQ(0, err);
+    ASSERT_EQ(1, damage.probes);
+    ASSERT_EQ(2, damage.reads);
+    ASSERT_FALSE(mv.mv_lost);
+    ASSERT_TRUE(mv.mv_vdata && mv.mv_vdata == mv.mv_buf);
+    ASSERT_EQ(0x5a, ((const uint8_t *)mv.mv_vdata)[mv.mv_vlen - 1]);
+    free(mv.mv_buf);
+    MOCK_UNSET_FN(kvset, kvset_iter_next_val_direct);
+    MOCK_UNSET_FN(kvset, kvset_iter_val_is_lost);
 }
 
 MTF_END_UTEST_COLLECTION(spill_test_col)
