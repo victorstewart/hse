@@ -567,6 +567,10 @@ MTF_DEFINE_UTEST_PREPOST(mbio_test, commit_syncs, test_pre_one_file, test_post)
         io_fault_fdatasync(sync_ok);
         mbidv[0] = mblock_write_small(lcl_ti, async);
         mbidv[1] = mblock_write_small(lcl_ti, async);
+        for (int i = 0; i < 2; i++) {
+            err = mpool_mblock_seal(mp, mbidv[i]);
+            ASSERT_EQ(0, merr_errno(err));
+        }
         ASSERT_EQ(0, syncc);
 
         err = mpool_mblock_commit(mp, mbidv[0]);

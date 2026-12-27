@@ -101,20 +101,70 @@ wbt_read_kmd_vref(
     vref->vr_type = vtype;
 }
 
-static void
+static HSE_ALWAYS_INLINE const struct wbt_node_hdr_omf *
+wbtr_node_addr(const struct kvs_mblk_desc *md, const struct wbt_desc *wbd, uint32_t node_num)
+{
+    assert(node_num < wbd->wbd_n_pages);
+
+    return md->map_base + (wbd->wbd_first_page + node_num) * PAGE_SIZE;
+}
+
+/* Get a node, and check that its data is good.
+ */
+static HSE_ALWAYS_INLINE merr_t
+wbtr_node_get(
+    const struct kvs_mblk_desc *md,
+    const struct wbt_desc *wbd,
+    uint32_t node_num,
+    const struct wbt_node_hdr_omf **node)
+{
+    *node = wbtr_node_addr(md, wbd, node_num);
+
+    return mblk_check(md, *node, PAGE_SIZE);
+}
+
+static HSE_ALWAYS_INLINE const void *
+wbtr_kmd_base(const struct kvs_mblk_desc *md, const struct wbt_desc *wbd)
+{
+    return md->map_base + PAGE_SIZE * (wbd->wbd_first_page + wbd->wbd_root + 1);
+}
+
+const void *
+wbtr_kmd_end(const struct kvs_mblk_desc *md, const struct wbt_desc *wbd)
+{
+    return wbtr_kmd_base(md, wbd) + PAGE_SIZE * wbd->wbd_kmd_pgc;
+}
+
+/* The iterator has no more keys after an error.
+ */
+static bool
+wbti_fail(struct wbti *self, merr_t err)
+{
+    self->err = err;
+    self->node_idx = NODE_EOF;
+
+    return false;
+}
+
+static bool
 wbti_get_page(struct wbti *self, uint32_t node_idx)
 {
-    size_t mblock_offset;
+    const struct wbt_node_hdr_omf *node;
+    merr_t err;
 
     assert(node_idx != self->node_idx || self->node == NULL);
 
-    mblock_offset = PAGE_SIZE * (node_idx + self->wbd->wbd_first_page);
-    self->node = self->base + mblock_offset;
+    err = wbtr_node_get(self->md, self->wbd, node_idx, &node);
+    if (ev(err))
+        return wbti_fail(self, err);
 
-    assert(omf_wbn_magic(self->node) == WBT_LFE_NODE_MAGIC);
+    assert(omf_wbn_magic(node) == WBT_LFE_NODE_MAGIC);
 
+    self->node = node;
     self->lfe_idx = -1;
     self->node_idx = node_idx;
+
+    return true;
 }
 
 /* Return the child of internal node @node that leads to the given key.
@@ -175,30 +225,29 @@ navigate:
     return omf_ine_left_child(wbt_ine(node, first));
 }
 
-static int
+/* Find the leaf node for the given key, and check it.
+ */
+static merr_t
 wbtr_seek_page(
-    const void *base,
+    const struct kvs_mblk_desc *md,
     const struct wbt_desc *wbd,
     const void *kt_data,
     uint kt_len,
-    uint lcp)
+    int *leaf)
 {
     const struct wbt_node_hdr_omf *node;
     int node_num;
-    size_t pg;
-
-    /* pull struct derefs out of the loop */
-    uint first_page = wbd->wbd_first_page;
+    merr_t err;
 
     /* search from root */
     node_num = wbd->wbd_root;
 
     /* prefetch root node header */
-    __builtin_prefetch(base + (first_page + wbd->wbd_root) * PAGE_SIZE);
+    __builtin_prefetch(wbtr_node_addr(md, wbd, node_num));
 
-    assert(0 <= node_num && node_num < wbd->wbd_n_pages);
-    pg = first_page + node_num;
-    node = base + pg * PAGE_SIZE;
+    err = wbtr_node_get(md, wbd, node_num, &node);
+    if (ev(err))
+        return err;
 
     while (omf_wbn_magic(node) == WBT_INE_NODE_MAGIC) {
         const int child = wbt_ine_child(node, kt_data, kt_len);
@@ -206,13 +255,16 @@ wbtr_seek_page(
         assert(child < node_num);
         node_num = child;
 
-        assert(0 <= node_num && node_num < wbd->wbd_n_pages);
-        pg = first_page + node_num;
-        node = base + pg * PAGE_SIZE;
-        __builtin_prefetch(node);
+        __builtin_prefetch(wbtr_node_addr(md, wbd, node_num));
+
+        err = wbtr_node_get(md, wbd, node_num, &node);
+        if (ev(err))
+            return err;
     }
 
-    return node_num;
+    *leaf = node_num;
+
+    return 0;
 }
 
 /*
@@ -276,11 +328,10 @@ wbti_seek_fwd(struct wbti *self, struct kvs_ktuple *kt)
     const struct wbt_node_hdr_omf *node;
     int j, cmp, node_num;
     int first, last, lfe_eof;
-    size_t pg;
     const void *kdata, *kt_data;
     uint klen, kt_len, cmplen;
     const struct wbt_lfe_omf *lfe;
-    struct wbt_desc *wbd = self->wbd;
+    merr_t err;
 
     bool create = kt->kt_len < 0;
     bool sfx_search;
@@ -294,12 +345,14 @@ wbti_seek_fwd(struct wbti *self, struct kvs_ktuple *kt)
     kt_data = kt->kt_data;
     kt_len = abs(kt->kt_len);
 
-    node_num = wbtr_seek_page(self->base, wbd, kt_data, kt_len, 0);
-    wbti_get_page(self, node_num);
+    err = wbtr_seek_page(self->md, self->wbd, kt_data, kt_len, &node_num);
+    if (ev(err))
+        return wbti_fail(self, err);
 
-    assert(0 <= node_num && node_num < wbd->wbd_n_pages);
-    pg = wbd->wbd_first_page + node_num;
-    node = self->base + pg * PAGE_SIZE;
+    if (!wbti_get_page(self, node_num))
+        return false;
+
+    node = self->node;
 
     /* at leaf */
     assert(omf_wbn_magic(node) == WBT_LFE_NODE_MAGIC);
@@ -467,11 +520,10 @@ wbti_seek_rev(struct wbti *self, struct kvs_ktuple *kt)
     const struct wbt_node_hdr_omf *node;
     int cmp, node_num;
     int first, last, lfe_eof;
-    size_t pg;
     const void *kdata, *kt_data;
     uint klen, kt_len, cmplen;
     const struct wbt_lfe_omf *lfe;
-    struct wbt_desc *wbd = self->wbd;
+    merr_t err;
     bool create = kt->kt_len < 0;
     bool sfx_search;
     const void *node_pfx;
@@ -485,19 +537,22 @@ wbti_seek_rev(struct wbti *self, struct kvs_ktuple *kt)
     /* Exploit the fact that kt->kt_data is padded with 0xff if this is a
      * cursor create.
      */
-    node_num = wbtr_seek_page(
-        self->base, wbd, kt->kt_data, create ? HSE_KVS_KEY_LEN_MAX : abs(kt->kt_len), 0);
+    err = wbtr_seek_page(
+        self->md, self->wbd, kt->kt_data, create ? HSE_KVS_KEY_LEN_MAX : abs(kt->kt_len),
+        &node_num);
+    if (ev(err))
+        return wbti_fail(self, err);
+
     dbg_nrepeat = 0;
 
 repeat:
     kt_data = kt->kt_data;
     kt_len = create ? HSE_KVS_KEY_LEN_MAX : abs(kt->kt_len);
 
-    wbti_get_page(self, node_num);
+    if (!wbti_get_page(self, node_num))
+        return false;
 
-    assert(0 <= node_num && node_num < wbd->wbd_n_pages);
-    pg = wbd->wbd_first_page + node_num;
-    node = self->base + pg * PAGE_SIZE;
+    node = self->node;
 
     /* at leaf */
     assert(omf_wbn_magic(node) == WBT_LFE_NODE_MAGIC);
@@ -620,12 +675,13 @@ wbti_seek(struct wbti *self, struct kvs_ktuple *seek)
 static void
 wbti_node_prev(struct wbti *self)
 {
-    if (self->node_idx > 0)
-        wbti_get_page(self, self->node_idx - 1);
-    else
+    if (self->node_idx == 0) {
         self->node_idx = NODE_EOF;
+        return;
+    }
 
-    self->lfe_idx = omf_wbn_num_keys(self->node) - 1;
+    if (wbti_get_page(self, self->node_idx - 1))
+        self->lfe_idx = omf_wbn_num_keys(self->node) - 1;
 }
 
 static void
@@ -634,7 +690,8 @@ wbti_node_advance(struct wbti *self)
     uint32_t max_idx = self->wbd->wbd_leaf + self->wbd->wbd_leaf_cnt;
 
     if (self->node_idx + 1 < max_idx) {
-        wbti_get_page(self, self->node_idx + 1);
+        if (!wbti_get_page(self, self->node_idx + 1))
+            return;
 
         if (self->node_idx + 2 < max_idx)
             __builtin_prefetch(self->node + PAGE_SIZE);
@@ -649,6 +706,7 @@ wbti_next_fwd(struct wbti *self, const void **kdata, uint *klen, const void **km
 {
     const struct wbt_lfe_omf *lfe;
     size_t off;
+    merr_t err;
 
     uint64_t seq HSE_MAYBE_UNUSED;
     uint cnt HSE_MAYBE_UNUSED;
@@ -676,6 +734,10 @@ wbti_next_fwd(struct wbti *self, const void **kdata, uint *klen, const void **km
     assert(off < self->wbd->wbd_kmd_pgc * PAGE_SIZE);
     *kmd = self->kmd + off;
 
+    err = wbtr_kmd_check(self->md, *kmd, self->kmd_end, 0);
+    if (ev(err))
+        return wbti_fail(self, err);
+
     return true;
 }
 
@@ -684,6 +746,7 @@ wbti_next_rev(struct wbti *self, const void **kdata, uint *klen, const void **km
 {
     const struct wbt_lfe_omf *lfe;
     size_t off;
+    merr_t err;
 
     uint64_t seq HSE_MAYBE_UNUSED;
     uint cnt HSE_MAYBE_UNUSED;
@@ -710,6 +773,10 @@ wbti_next_rev(struct wbti *self, const void **kdata, uint *klen, const void **km
     assert(off < self->wbd->wbd_kmd_pgc * PAGE_SIZE);
     *kmd = self->kmd + off;
 
+    err = wbtr_kmd_check(self->md, *kmd, self->kmd_end, 0);
+    if (ev(err))
+        return wbti_fail(self, err);
+
     return true;
 }
 
@@ -720,10 +787,16 @@ wbti_next(struct wbti *self, const void **kdata, uint *klen, const void **kmd)
                          : wbti_next_fwd(self, kdata, klen, kmd);
 }
 
-void
+merr_t
+wbti_error(const struct wbti *self)
+{
+    return self->err;
+}
+
+merr_t
 wbti_reset(
     struct wbti *self,
-    const void *base,
+    const struct kvs_mblk_desc *md,
     struct wbt_desc *desc,
     struct kvs_ktuple *seek,
     bool reverse,
@@ -732,9 +805,11 @@ wbti_reset(
     /* self is not zeroed out so be sure to initialize all fields.
      */
     self->wbd = desc;
-    self->base = base;
+    self->md = md;
     self->node = NULL;
-    self->kmd = base + PAGE_SIZE * (self->wbd->wbd_first_page + self->wbd->wbd_root + 1);
+    self->kmd = wbtr_kmd_base(md, desc);
+    self->kmd_end = wbtr_kmd_end(md, desc);
+    self->err = 0;
 
     self->node_idx = 0;
     self->lfe_idx = 0;
@@ -743,14 +818,14 @@ wbti_reset(
     if (seek) {
         if (!wbti_seek(self, seek))
             self->node_idx = NODE_EOF;
-    } else {
-        wbti_get_page(self, reverse ? desc->wbd_leaf_cnt - 1 : 0);
-
+    } else if (wbti_get_page(self, reverse ? desc->wbd_leaf_cnt - 1 : 0)) {
         if (reverse) {
             self->lfe_idx = omf_wbn_num_keys(self->node);
             self->node_idx = desc->wbd_leaf + desc->wbd_leaf_cnt - 1;
         }
     }
+
+    return self->err;
 }
 
 /* Return the entry for the given key in leaf node @node, NULL if there is none.
@@ -801,7 +876,7 @@ wbt_lfe_find(const struct wbt_node_hdr_omf *node, const void *kt_data, uint kt_l
     return NULL;
 }
 
-/* Return the offset from @base of the metadata of leaf entry @lfe.
+/* Return the offset in the mblock of the metadata of leaf entry @lfe.
  */
 static HSE_ALWAYS_INLINE size_t
 wbt_lfe_kmd_off(
@@ -818,22 +893,34 @@ wbt_lfe_kmd_off(
 
 /* Find the newest value at or below view @seq in the metadata at @kmd.
  */
-static HSE_ALWAYS_INLINE void
+static HSE_ALWAYS_INLINE merr_t
 wbt_kmd_find(
+    const struct kvs_mblk_desc *md,
+    const struct wbt_desc *wbd,
     const void *kmd,
     uint64_t seq,
     enum key_lookup_res *lookup_res,
     struct vgmap *vgmap,
     struct kvs_vtuple_ref *vref)
 {
+    const void *kmd_end = wbtr_kmd_end(md, wbd);
     size_t off = 0;
     uint64_t vseq;
     uint nvals;
+    merr_t err;
+
+    err = wbtr_kmd_check(md, kmd, kmd_end, 0);
+    if (ev(err))
+        return err;
 
     nvals = kmd_count(kmd, &off);
     assert(nvals > 0);
 
     while (nvals--) {
+        err = wbtr_kmd_check(md, kmd, kmd_end, off);
+        if (ev(err))
+            return err;
+
         wbt_read_kmd_vref(kmd, vgmap, &off, &vseq, vref);
         if (seq >= vseq) {
             vref->vr_seq = vseq;
@@ -844,16 +931,18 @@ wbt_kmd_find(
             else
                 *lookup_res = FOUND_VAL;
 
-            return;
+            return 0;
         }
     }
 
     *lookup_res = NOT_FOUND;
+
+    return 0;
 }
 
 merr_t
 wbtr_read_vref(
-    const void *base,
+    const struct kvs_mblk_desc *md,
     const struct wbt_desc *wbd,
     const struct kvs_ktuple *kt,
     uint64_t seq,
@@ -864,6 +953,7 @@ wbtr_read_vref(
     const struct wbt_node_hdr_omf *node;
     const struct wbt_lfe_omf *lfe;
     int node_num;
+    merr_t err;
 
     assert(kt->kt_len > 0);
 
@@ -873,21 +963,23 @@ wbtr_read_vref(
     if (HSE_UNLIKELY(!wbd->wbd_n_pages))
         return 0;
 
-    node_num = wbtr_seek_page(base, wbd, kt->kt_data, kt->kt_len, 0);
+    err = wbtr_seek_page(md, wbd, kt->kt_data, kt->kt_len, &node_num);
+    if (ev(err))
+        return err;
 
-    assert(0 <= node_num && node_num < wbd->wbd_n_pages);
-    node = base + (wbd->wbd_first_page + node_num) * PAGE_SIZE;
+    node = wbtr_node_addr(md, wbd, node_num);
 
     lfe = wbt_lfe_find(node, kt->kt_data, kt->kt_len);
-    if (lfe)
-        wbt_kmd_find(base + wbt_lfe_kmd_off(wbd, node, lfe), seq, lookup_res, vgmap, vref);
+    if (!lfe)
+        return 0;
 
-    return 0;
+    return wbt_kmd_find(
+        md, wbd, md->map_base + wbt_lfe_kmd_off(wbd, node, lfe), seq, lookup_res, vgmap, vref);
 }
 
 bool
 wbtr_step(
-    const void *base,
+    const struct kvs_mblk_desc *md,
     const struct wbt_desc *wbd,
     const struct kvs_ktuple *kt,
     uint32_t *node_num,
@@ -896,10 +988,10 @@ wbtr_step(
     const struct wbt_node_hdr_omf *node;
     const struct wbt_lfe_omf *lfe;
 
-    assert(*node_num < wbd->wbd_n_pages);
-    node = base + (wbd->wbd_first_page + *node_num) * PAGE_SIZE;
-
     *kmd_off = 0;
+
+    if (ev(wbtr_node_get(md, wbd, *node_num, &node)))
+        return false;
 
     if (omf_wbn_magic(node) == WBT_INE_NODE_MAGIC) {
         *node_num = wbt_ine_child(node, kt->kt_data, kt->kt_len);
@@ -937,7 +1029,7 @@ wbti_alloc(struct wbti **wbti_out)
 merr_t
 wbti_create(
     struct wbti **wbti_out,
-    const void *base,
+    const struct kvs_mblk_desc *md,
     struct wbt_desc *desc,
     struct kvs_ktuple *seek,
     bool reverse,
@@ -950,7 +1042,11 @@ wbti_create(
     if (ev(err))
         return err;
 
-    wbti_reset(self, base, desc, seek, reverse, cache);
+    err = wbti_reset(self, md, desc, seek, reverse, cache);
+    if (ev(err)) {
+        wbti_destroy(self);
+        return err;
+    }
 
     *wbti_out = self;
     return 0;

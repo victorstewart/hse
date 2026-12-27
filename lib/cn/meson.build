@@ -26,6 +26,7 @@ cn_sources = files(
     'kvset_split.c',
     'kvs_mblk_desc.c',
     'mbset.c',
+    'merge_val.c',
     'move.c',
     'node_split.c',
     'ptomb_list.c',

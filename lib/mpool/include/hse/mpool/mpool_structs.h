@@ -55,6 +55,7 @@ struct mpool_cparams {
  *
  * @path:      storage path
  * @io_uring:  use io_uring for mblock I/O if the kernel supports it
+ * @csum_disable: do not store checksums of new mblocks
  */
 struct mpool_rparams {
     struct {
@@ -62,6 +63,7 @@ struct mpool_rparams {
         char path[PATH_MAX];
     } mclass[HSE_MCLASS_COUNT];
     bool io_uring;
+    bool csum_disable;
 };
 
 /**
@@ -106,6 +108,19 @@ struct mpool_props {
     struct mpool_mclass_props mclass[HSE_MCLASS_COUNT];
 };
 
+/**
+ * struct mblock_csum_props - where the checksums of an mblock are, see mblock_csum.h
+ *
+ * @seed: seed of the checksums
+ * @pg:   first page of the table
+ * @type: MBLOCK_CSUM_NONE if the mblock has no checksums
+ */
+struct mblock_csum_props {
+    uint64_t seed;
+    uint16_t pg;
+    uint8_t type;
+};
+
 /*
  * struct mblock_props -
  *
@@ -114,6 +129,7 @@ struct mpool_props {
  * @mpr_write_len:    written user-data in bytes
  * @mpr_mclass:       media class
  * @mpr_ra_pages:     read-ahead size in pages
+ * @mpr_csum:         checksums
  */
 struct mblock_props {
     uint64_t mpr_objid;
@@ -121,6 +137,7 @@ struct mblock_props {
     uint32_t mpr_write_len;
     uint32_t mpr_mclass;
     uint16_t mpr_ra_pages;
+    struct mblock_csum_props mpr_csum;
 };
 
 struct mpool_file_cb {

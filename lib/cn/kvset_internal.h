@@ -34,8 +34,8 @@ struct kvset_hblk {
 
     struct key_disc kh_pfx_max_disc;
     struct key_disc kh_pfx_min_disc;
-    const void *kh_pfx_max;
-    const void *kh_pfx_min;
+    const void *kh_pfx_max; /* NULL or kh_pfx_buf[0] */
+    const void *kh_pfx_min; /* NULL or kh_pfx_buf[1] */
     uint8_t kh_pfx_max_len;
     uint8_t kh_pfx_min_len;
 
@@ -43,6 +43,8 @@ struct kvset_hblk {
     uint64_t kh_seqno_max; /* max seqno */
 
     struct hblk_metrics kh_metrics;
+
+    uint8_t kh_pfx_buf[2][HSE_KVS_PFX_LEN_MAX];
 };
 
 struct kvset_kblk {

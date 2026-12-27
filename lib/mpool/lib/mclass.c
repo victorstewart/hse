@@ -46,6 +46,7 @@ struct media_class {
     bool gclose;
     bool directio;
     bool lazysync;
+    bool csum;
     uint16_t ra_pages;
     char *dpath;
     char *upath;
@@ -144,6 +145,7 @@ mclass_open(
     }
 
     mc->lazysync = params->lazysync;
+    mc->csum = params->csum;
 
     err = mblock_fset_open(mc, params->filecnt, params->fmaxsz, flags, &mc->mbfsp);
     if (err) {
@@ -395,6 +397,12 @@ bool
 mclass_lazysync(const struct media_class *mc)
 {
     return mc->lazysync;
+}
+
+bool
+mclass_csum(const struct media_class *mc)
+{
+    return mc->csum;
 }
 
 size_t

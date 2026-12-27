@@ -103,6 +103,7 @@ struct kvdb_rparams {
 
     bool dio_enable[HSE_MCLASS_COUNT];
     bool io_uring_enable;
+    bool csum_enable;
     struct mclass_policy mclass_policies[HSE_MPOLICY_COUNT];
 };
 

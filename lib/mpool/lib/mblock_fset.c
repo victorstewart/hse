@@ -7,6 +7,7 @@
 #include <sys/statvfs.h>
 
 #include <hse/logging/logging.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/util/assert.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/minmax.h>
@@ -526,6 +527,7 @@ mblock_fset_open(
         }
 
         fparams.metaio = &mbfsp->io;
+        fparams.csum = mclass_csum(mc);
 
         err = mblock_file_open(mbfsp, mc, &fparams, flags, mbfsp->mhdr.vers, &mbfsp->filev[i]);
         if (err)
@@ -646,6 +648,24 @@ mblock_fset_alloc(struct mblock_fset *mbfsp, uint32_t flags, int mbidc, uint64_t
 }
 
 merr_t
+mblock_fset_seal(struct mblock_fset *mbfsp, uint64_t mbid)
+{
+    if (!mbfsp || file_id(mbid) > mbfsp->mhdr.fcnt)
+        return merr(EINVAL);
+
+    return mblock_file_seal(mbfsp->filev[file_index(mbid)], mbid);
+}
+
+merr_t
+mblock_fset_spoil(struct mblock_fset *mbfsp, uint64_t mbid, uint32_t pg, uint32_t cnt)
+{
+    if (!mbfsp || file_id(mbid) > mbfsp->mhdr.fcnt)
+        return merr(EINVAL);
+
+    return mblock_csum_spoil(mbfsp->filev[file_index(mbid)], mbid, pg, cnt);
+}
+
+merr_t
 mblock_fset_commit(struct mblock_fset *mbfsp, uint64_t *mbidv, int mbidc)
 {
     struct mblock_file *mbfp;
@@ -751,6 +771,15 @@ mblock_fset_read(
     mbfp = mbfsp->filev[file_index(mbid)];
 
     return mblock_read(mbfp, mbid, iov, iovc, off);
+}
+
+merr_t
+mblock_fset_evict(struct mblock_fset *mbfsp, uint64_t mbid, off_t off, size_t len)
+{
+    if (!mbfsp || file_id(mbid) > mbfsp->mhdr.fcnt)
+        return merr(EINVAL);
+
+    return mblock_evict(mbfsp->filev[file_index(mbid)], mbid, off, len);
 }
 
 merr_t
@@ -860,6 +889,7 @@ mblock_fset_clone(
 {
     struct mblock_file *src_mbfp, *tgt_mbfp;
     struct mblock_file_mbinfo src_mbinfo, tgt_mbinfo;
+    struct mblock_props src_props;
     off_t src_off = off, tgt_off = off;
     uint64_t tgt_mbid;
     size_t wlen;
@@ -872,6 +902,8 @@ mblock_fset_clone(
 
     src_mbfp = mbfsp->filev[file_index(src_mbid)];
     err = mblock_info_get(src_mbfp, src_mbid, &src_mbinfo);
+    if (!err)
+        err = mblock_file_find(src_mbfp, &src_mbid, 1, &src_props);
     if (err)
         return err;
 
@@ -903,6 +935,24 @@ mblock_fset_clone(
         goto errout;
 
     mblock_file_written(tgt_mbfp);
+
+    /* Copy the checksums rather than computing new ones, because the new ones would also be
+     * right if the data is damaged.
+     */
+    if (src_props.mpr_csum.type != MBLOCK_CSUM_NONE) {
+        const off_t tbloff = src_props.mpr_csum.pg * PAGE_SIZE;
+
+        err = mbfsp->io.clone(
+            src_mbinfo.fd, src_mbinfo.off + tbloff, tgt_mbinfo.fd, tgt_mbinfo.off + tbloff,
+            mblock_csum_tbl_len(src_props.mpr_csum.pg) * PAGE_SIZE, 0);
+        if (!err)
+            err = mblock_csum_inherit(tgt_mbfp, tgt_mbid, &src_props.mpr_csum);
+        if (err)
+            goto errout;
+
+        mblock_file_written(tgt_mbfp);
+    }
+
     mblock_wlen_set(tgt_mbfp, tgt_mbid, off + len, false, off > 0);
 
     *mbid_out = tgt_mbid;

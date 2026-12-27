@@ -3,11 +3,13 @@
  * SPDX-FileCopyrightText: Copyright 2021 Micron Technology, Inc.
  */
 
+#include <fcntl.h>
 #include <ftw.h>
 
 #include <sys/mman.h>
 
 #include <hse/logging/logging.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/util/assert.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/log2.h>
@@ -53,6 +55,21 @@ struct mblock_mmap {
 };
 
 /**
+ * struct mblock_csumtab - checksums of an mblock that isn't committed yet
+ *
+ * @ct_node:  linkage in the tree of the mblock file
+ * @ct_block: block of the mblock
+ * @ct_csum:  where the table is, the type is not set until it is there
+ * @ct_tbl:   the table
+ */
+struct mblock_csumtab {
+    struct rb_node ct_node;
+    uint32_t ct_block;
+    struct mblock_csum_props ct_csum;
+    uint32_t *ct_tbl;
+};
+
+/**
  * struct mblock_file - mblock file handle (one per file)
  *
  * @rgnmap: region map for block management
@@ -82,6 +99,10 @@ struct mblock_mmap {
  * @unsynced:  data was written since the last sync started (lazysync only)
  * @sync_lock: serializes the syncs, and protects sync_err
  * @sync_err:  a sync failed, hence no later commit can vouch for the data
+ *
+ * @csum:      store checksums of new mblocks
+ * @csum_lock: protects csum_root
+ * @csum_root: checksums of the mblocks that aren't committed yet
  *
  * @wlen:      total write length for this file
  * @mbcnt:     count of allocated mblocks
@@ -117,6 +138,10 @@ struct mblock_file {
     atomic_int   unsynced;
     bool         lazysync;
 
+    struct mutex   csum_lock HSE_L1D_ALIGNED;
+    struct rb_root csum_root;
+    bool           csum;
+
     atomic_long wlen HSE_L1D_ALIGNED;
     atomic_int  mbcnt;
 };
@@ -126,6 +151,9 @@ struct mblock_file {
 /* Forward declarations */
 static void
 mblock_file_unmap(struct mblock_file *mbfp);
+
+static HSE_ALWAYS_INLINE uint32_t
+mblock_wlen_get(const struct mblock_file *mbfp, uint64_t mbid);
 
 static int
 mblock_mmap_cshift(size_t mblocksz);
@@ -444,7 +472,7 @@ mblock_file_meta_format(struct mblock_file *mbfp, char *addr, struct mblock_file
 static void
 mblock_file_upgrade_log(char *ugaddr, uint64_t mbid, uint32_t wlen)
 {
-    struct mblock_oid_info mbinfo;
+    struct mblock_oid_info mbinfo = { 0 };
 
     ugaddr += mblock_meta_offset(mbid);
 
@@ -547,7 +575,12 @@ mblock_oid_isvalid(uint64_t mbid, uint64_t omfid, uint32_t wlen, uint32_t omfwle
 }
 
 static merr_t
-mblock_file_meta_log(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, bool delete)
+mblock_file_meta_log(
+    struct mblock_file *mbfp,
+    uint64_t *mbidv,
+    int mbidc,
+    bool delete,
+    const struct mblock_csum_props *csum)
 {
     struct mblock_oid_info mbinfo;
     uint32_t wlen;
@@ -573,6 +606,7 @@ mblock_file_meta_log(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, bool 
     } else {
         mbinfo.mb_oid = *mbidv;
         mbinfo.mb_wlen = wlen;
+        mbinfo.mb_csum = *csum;
         omf_mblock_oid_pack(&mbinfo, addr);
     }
 
@@ -580,6 +614,237 @@ mblock_file_meta_log(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, bool 
     mutex_unlock(&mbfp->meta_lock);
 
     return err;
+}
+
+/**
+ * Mblock checksum interfaces, see mblock_csum.h.
+ */
+
+static struct mblock_csumtab *
+mblock_csumtab_find(struct mblock_file *mbfp, uint32_t block)
+{
+    struct rb_node *node;
+
+    mutex_lock(&mbfp->csum_lock);
+    node = mbfp->csum_root.rb_node;
+
+    while (node) {
+        struct mblock_csumtab *ct = rb_entry(node, struct mblock_csumtab, ct_node);
+
+        if (block == ct->ct_block)
+            break;
+
+        node = (block < ct->ct_block) ? node->rb_left : node->rb_right;
+    }
+    mutex_unlock(&mbfp->csum_lock);
+
+    return node ? rb_entry(node, struct mblock_csumtab, ct_node) : NULL;
+}
+
+/* Only the thread that writes the mblock uses its table. */
+static struct mblock_csumtab *
+mblock_csumtab_create(struct mblock_file *mbfp, uint64_t mbid)
+{
+    const size_t sz = mblock_csum_tbl_len(mbfp->mblocksz / PAGE_SIZE) * PAGE_SIZE;
+    struct mblock_csumtab *ct;
+    struct rb_node **new, *parent = NULL;
+
+    ct = calloc(1, sizeof(*ct));
+    if (!ct)
+        return NULL;
+
+    ct->ct_tbl = aligned_alloc(PAGE_SIZE, sz);
+    if (!ct->ct_tbl) {
+        free(ct);
+        return NULL;
+    }
+
+    memset(ct->ct_tbl, 0, sz);
+    ct->ct_block = block_id(mbid);
+    ct->ct_csum.seed = mbid;
+
+    mutex_lock(&mbfp->csum_lock);
+    new = &mbfp->csum_root.rb_node;
+
+    while (*new) {
+        struct mblock_csumtab *this = rb_entry(*new, struct mblock_csumtab, ct_node);
+
+        assert(this->ct_block != ct->ct_block);
+
+        parent = *new;
+        new = (ct->ct_block < this->ct_block) ? &parent->rb_left : &parent->rb_right;
+    }
+
+    rb_link_node(&ct->ct_node, parent, new);
+    rb_insert_color(&ct->ct_node, &mbfp->csum_root);
+    mutex_unlock(&mbfp->csum_lock);
+
+    return ct;
+}
+
+static void
+mblock_csumtab_destroy(struct mblock_file *mbfp, struct mblock_csumtab *ct)
+{
+    if (!ct)
+        return;
+
+    mutex_lock(&mbfp->csum_lock);
+    rb_erase(&ct->ct_node, &mbfp->csum_root);
+    mutex_unlock(&mbfp->csum_lock);
+
+    free(ct->ct_tbl);
+    free(ct);
+}
+
+/* Compute the checksums of data that goes to offset @off of the mblock.
+ */
+static merr_t
+mblock_csum_add(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct iovec *iov,
+    int iovc,
+    size_t off)
+{
+    struct mblock_csumtab *ct;
+    char *bounce = NULL;
+    size_t part = 0;
+    uint32_t pg;
+
+    if (!mbfp->csum)
+        return 0;
+
+    ct = mblock_csumtab_find(mbfp, block_id(mbid));
+    if (!ct) {
+        if (ev(off > 0))
+            return 0; /* somebody adds to a committed mblock */
+
+        ct = mblock_csumtab_create(mbfp, mbid);
+        if (!ct)
+            return merr(ENOMEM);
+    } else if (ev(ct->ct_csum.type != MBLOCK_CSUM_NONE)) {
+        /* The new data overwrites the table that is on media. */
+        if (ct->ct_csum.seed != mbid) {
+            mblock_csumtab_destroy(mbfp, ct);
+            return 0; /* somebody adds to a clone */
+        }
+
+        ct->ct_csum.type = MBLOCK_CSUM_NONE;
+    }
+
+    pg = off / PAGE_SIZE;
+
+    for (int i = 0; i < iovc; i++) {
+        const char *buf = iov[i].iov_base;
+        size_t len = iov[i].iov_len;
+
+        while (len > 0) {
+            const size_t n = min_t(size_t, len, PAGE_SIZE - part);
+            const char *page = buf;
+
+            /* Usually, the buffers have whole pages. */
+            if (HSE_UNLIKELY(n < PAGE_SIZE)) {
+                if (!bounce) {
+                    bounce = malloc(PAGE_SIZE);
+                    if (!bounce)
+                        return merr(ENOMEM);
+                }
+
+                memcpy(bounce + part, buf, n);
+                page = bounce;
+            }
+
+            part = (part + n) % PAGE_SIZE;
+            buf += n;
+            len -= n;
+
+            if (part == 0) {
+                mblock_csum_set(ct->ct_tbl, pg, mblock_csum_page(ct->ct_csum.seed, pg, page));
+                pg++;
+            }
+        }
+    }
+
+    assert(part == 0);
+    free(bounce);
+
+    return 0;
+}
+
+/* Write the checksums of an mblock after its data, as the last step before it is synced.
+ */
+static merr_t
+mblock_csum_write(struct mblock_file *mbfp, uint64_t mbid, struct mblock_csumtab *ct)
+{
+    const uint32_t wlen = mblock_wlen_get(mbfp, mbid);
+    const uint32_t tblpgc = mblock_csum_tbl_len(wlen / PAGE_SIZE);
+    struct iovec iov;
+    merr_t err;
+
+    if (tblpgc == 0)
+        return 0;
+
+    /* The caller should have left room for it, see mblock_csum_data_max(). */
+    if (ev(wlen + tblpgc * PAGE_SIZE > mbfp->mblocksz))
+        return 0;
+
+    for (uint32_t i = 0; i < tblpgc; i++)
+        mblock_csum_tbl_seal(ct->ct_csum.seed, i, (char *)ct->ct_tbl + i * PAGE_SIZE);
+
+    iov.iov_base = ct->ct_tbl;
+    iov.iov_len = tblpgc * PAGE_SIZE;
+
+    err = mbfp->dataio.write(
+        mbfp->fd, block_off(mbid, mbfp->mblocksz) + wlen, &iov, 1, 0, NULL);
+    if (err)
+        return err;
+
+    mblock_file_written(mbfp);
+
+    ct->ct_csum.pg = wlen / PAGE_SIZE;
+    ct->ct_csum.type = MBLOCK_CSUM_CRC32C;
+
+    return 0;
+}
+
+merr_t
+mblock_csum_spoil(struct mblock_file *mbfp, uint64_t mbid, uint32_t pg, uint32_t cnt)
+{
+    struct mblock_csumtab *ct;
+
+    INVARIANT(mbfp);
+
+    if (!mbfp->csum)
+        return merr(ENOTSUP);
+
+    if (pg + cnt > mblock_wlen_get(mbfp, mbid) / PAGE_SIZE)
+        return merr(EINVAL);
+
+    ct = mblock_csumtab_find(mbfp, block_id(mbid));
+    if (!ct || ct->ct_csum.type != MBLOCK_CSUM_NONE)
+        return merr(EINVAL);
+
+    for (; cnt > 0; pg++, cnt--)
+        mblock_csum_set(ct->ct_tbl, pg, mblock_csum_spoiled(mblock_csum_get(ct->ct_tbl, pg)));
+
+    return 0;
+}
+
+merr_t
+mblock_csum_inherit(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct mblock_csum_props *csum)
+{
+    struct mblock_csumtab *ct;
+
+    ct = mblock_csumtab_create(mbfp, mbid);
+    if (!ct)
+        return merr(ENOMEM);
+
+    ct->ct_csum = *csum;
+
+    return 0;
 }
 
 /**
@@ -701,6 +966,10 @@ mblock_file_open(
 
     mbfp->lazysync = mclass_lazysync(mc);
 
+    mutex_init(&mbfp->csum_lock);
+    mbfp->csum_root = RB_ROOT;
+    mbfp->csum = params->csum;
+
     mbfp->fszmax = fszmax;
     err = mblock_rgnmap_init(mbfp, params->rmcache);
     if (err) {
@@ -764,6 +1033,7 @@ err_exit:
 void
 mblock_file_close(struct mblock_file *mbfp)
 {
+    struct mblock_csumtab *ct, *nextct;
     struct mblock_rgnmap *rgnmap;
     struct mblock_rgn *rgn, *next;
 
@@ -776,6 +1046,11 @@ mblock_file_close(struct mblock_file *mbfp)
         kmem_cache_free(rgnmap->rm_cache, rgn);
 
     rgnmap->rm_cache = NULL;
+
+    rbtree_postorder_for_each_entry_safe(ct, nextct, &mbfp->csum_root, ct_node) {
+        free(ct->ct_tbl);
+        free(ct);
+    }
 
     mblock_file_unmap(mbfp);
 
@@ -889,7 +1164,12 @@ mblock_file_alloc(struct mblock_file *mbfp, uint32_t flags, int mbidc, uint64_t 
 }
 
 static merr_t
-mblock_file_meta_validate(const struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, bool exists)
+mblock_file_meta_validate(
+    const struct mblock_file *mbfp,
+    uint64_t *mbidv,
+    int mbidc,
+    bool exists,
+    struct mblock_csum_props *csum)
 {
     struct mblock_oid_info mbinfo;
     uint32_t wlen;
@@ -911,6 +1191,9 @@ mblock_file_meta_validate(const struct mblock_file *mbfp, uint64_t *mbidv, int m
         else
             err = merr(EINVAL);
     }
+
+    if (!err)
+        *csum = mbinfo.mb_csum; /* all zero if the mblock isn't committed */
 
     return err;
 }
@@ -954,6 +1237,7 @@ mblock_alen_get(struct mblock_file *mbfp, uint64_t mbid, uint32_t *alen)
 merr_t
 mblock_file_find(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, struct mblock_props *props)
 {
+    struct mblock_csum_props csum;
     merr_t err, err2;
     uint32_t block;
 
@@ -968,9 +1252,11 @@ mblock_file_find(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, struct mb
         return err;
     }
 
-    err2 = mblock_file_meta_validate(mbfp, mbidv, mbidc, !err);
+    err2 = mblock_file_meta_validate(mbfp, mbidv, mbidc, !err, &csum);
     if (!err && !err2 && props) {
         uint32_t alen = 0;
+
+        props->mpr_csum = csum;
 
         props->mpr_objid = *mbidv;
         props->mpr_mclass = mcid_to_mclass(mbfp->mcid);
@@ -978,6 +1264,8 @@ mblock_file_find(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc, struct mb
 
         if (mblock_is_punched(mbfp, *mbidv)) {
             err2 = mblock_alen_get(mbfp, *mbidv, &alen);
+            if (!err2 && csum.type != MBLOCK_CSUM_NONE)
+                alen -= min_t(uint32_t, alen, mblock_csum_tbl_len(csum.pg) * PAGE_SIZE);
             if (!err2 && mblock_is_prealloced(mbfp, *mbidv))
                 alen += (mbfp->mblocksz - props->mpr_write_len);
         } else if (mblock_is_prealloced(mbfp, *mbidv)) {
@@ -1026,8 +1314,27 @@ mblock_file_sync(struct mblock_file *mbfp)
 }
 
 merr_t
+mblock_file_seal(struct mblock_file *mbfp, uint64_t mbid)
+{
+    struct mblock_csumtab *ct;
+
+    INVARIANT(mbfp);
+
+    /* It has no table if it is empty.  A clone, or an mblock that is already sealed, has it on
+     * media.
+     */
+    ct = mblock_csumtab_find(mbfp, block_id(mbid));
+    if (!ct || ct->ct_csum.type != MBLOCK_CSUM_NONE)
+        return 0;
+
+    return mblock_csum_write(mbfp, mbid, ct);
+}
+
+merr_t
 mblock_file_commit(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc)
 {
+    struct mblock_csum_props csum = { 0 };
+    struct mblock_csumtab *ct;
     bool delete = false;
     uint32_t block;
     merr_t err;
@@ -1041,9 +1348,20 @@ mblock_file_commit(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc)
         return err;
 
     hse_wmesg_tls = "mbcommit";
-    err = mblock_file_sync(mbfp);
+
+    err = mblock_file_seal(mbfp, *mbidv);
+
+    ct = mblock_csumtab_find(mbfp, block);
+    if (ct)
+        csum = ct->ct_csum;
+
     if (!err)
-        err = mblock_file_meta_log(mbfp, mbidv, mbidc, delete);
+        err = mblock_file_sync(mbfp);
+    if (!err)
+        err = mblock_file_meta_log(mbfp, mbidv, mbidc, delete, &csum);
+    if (!err)
+        mblock_csumtab_destroy(mbfp, ct);
+
     hse_wmesg_tls = "-";
 
     return err;
@@ -1064,9 +1382,11 @@ mblock_file_delete(struct mblock_file *mbfp, uint64_t *mbidv, int mbidc)
     if (err)
         return err;
 
-    err = mblock_file_meta_log(mbfp, mbidv, mbidc, true);
+    err = mblock_file_meta_log(mbfp, mbidv, mbidc, true, NULL);
     if (err)
         return err;
+
+    mblock_csumtab_destroy(mbfp, mblock_csumtab_find(mbfp, block));
 
     mblocksz = mbfp->mblocksz;
     rc = fallocate(
@@ -1094,7 +1414,7 @@ mblock_punch(struct mblock_file *mbfp, uint64_t mbid, off_t off, size_t len)
     struct mblock_oid_info mbinfo;
     uint32_t block;
     bool prealloced;
-    size_t wlen;
+    size_t wlen, tail = 0;
     merr_t err;
     char *addr;
 
@@ -1108,27 +1428,48 @@ mblock_punch(struct mblock_file *mbfp, uint64_t mbid, off_t off, size_t len)
     if (off < 0 || off >= wlen || off + len > wlen)
         return merr(EINVAL);
 
-    prealloced = mblock_is_prealloced(mbfp, mbid);
-    if (len == 0 || off + len == wlen) {
-        len = prealloced ? mbfp->mblocksz - off : wlen - off;
-        assert(PAGE_ALIGNED(len));
-    }
-
     block = block_id(mbid);
     err = mblock_rgn_find(&mbfp->rgnmap, block + 1);
     if (err)
         return err;
 
+    addr = mbfp->meta_addr;
+    addr += mblock_meta_offset(mbid);
+
+    mutex_lock(&mbfp->meta_lock);
+    err = omf_mblock_oid_unpack(addr, MBLOCK_METAHDR_VERSION, true, &mbinfo);
+    mutex_unlock(&mbfp->meta_lock);
+    if (err)
+        return err;
+
+    prealloced = mblock_is_prealloced(mbfp, mbid);
+
     /* Adjust wlen if the punch range includes the end of an mblock */
-    if (off + len >= wlen) {
+    if (len == 0 || off + len == wlen) {
+        size_t end = prealloced ? mbfp->mblocksz : wlen;
+
+        /* The checksums are after the data.  What is left of the mblock still needs them. */
+        if (mbinfo.mb_csum.type != MBLOCK_CSUM_NONE) {
+            const size_t tbloff = mbinfo.mb_csum.pg * PAGE_SIZE;
+            const size_t tblend = tbloff + mblock_csum_tbl_len(mbinfo.mb_csum.pg) * PAGE_SIZE;
+
+            if (off == 0) {
+                memset(&mbinfo.mb_csum, 0, sizeof(mbinfo.mb_csum));
+                end = max_t(size_t, end, tblend);
+            } else {
+                tail = prealloced ? mbfp->mblocksz - tblend : 0;
+                end = tbloff;
+            }
+        }
+
+        len = end - off;
+        assert(PAGE_ALIGNED(len));
+
         wlen = off;
         prealloced = false;
     }
 
     mblock_wlen_set(mbfp, mbid, wlen, prealloced, true);
-
-    addr = mbfp->meta_addr;
-    addr += mblock_meta_offset(mbid);
 
     mbinfo.mb_oid = mbid;
     mbinfo.mb_wlen = atomic_read(mbfp->wlenv + block);
@@ -1144,6 +1485,10 @@ mblock_punch(struct mblock_file *mbfp, uint64_t mbid, off_t off, size_t len)
         rc = fallocate(
             mbfp->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
             off + block_off(mbid, mbfp->mblocksz), len);
+        if (rc == 0 && tail > 0)
+            rc = fallocate(
+                mbfp->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                block_off(mbid, mbfp->mblocksz) + mbfp->mblocksz - tail, tail);
 
         err = rc < 0 ? merr(errno) : 0;
     }
@@ -1248,6 +1593,22 @@ mblock_read(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, in
     return err;
 }
 
+merr_t
+mblock_evict(struct mblock_file *mbfp, uint64_t mbid, off_t off, size_t len)
+{
+    int rc;
+
+    INVARIANT(mbfp);
+
+    if (off < 0 || off + len > mbfp->mblocksz)
+        return merr(EINVAL);
+
+    rc = posix_fadvise(
+        mbfp->fd, block_off(mbid, mbfp->mblocksz) + off, len, POSIX_FADV_DONTNEED);
+
+    return rc ? merr(rc) : 0;
+}
+
 static merr_t
 mblock_write_check(
     struct mblock_file *mbfp,
@@ -1309,6 +1670,10 @@ mblock_write_prep(
     if (err)
         return err;
 
+    err = mblock_csum_add(mbfp, mbid, iov, iovc, mblock_wlen_get(mbfp, mbid));
+    if (err)
+        return err;
+
     mblock_wlen_add(mbfp, mbid, io->len);
     atomic_add(&mbfp->wlen, io->len);
 
@@ -1325,6 +1690,10 @@ mblock_write(struct mblock_file *mbfp, uint64_t mbid, const struct iovec *iov, i
         return 0;
 
     err = mblock_write_check(mbfp, mbid, iov, iovc, &io);
+    if (err)
+        return err;
+
+    err = mblock_csum_add(mbfp, mbid, iov, iovc, mblock_wlen_get(mbfp, mbid));
     if (err)
         return err;
 

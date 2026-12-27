@@ -85,6 +85,26 @@ merr_t
 mblock_fset_alloc(struct mblock_fset *mbfsp, uint32_t flags, int mbidc, uint64_t *mbidv);
 
 /**
+ * mblock_fset_seal() - write the checksums of an mblock, see mpool_mblock_seal()
+ *
+ * @mbfsp: mblock fileset handle
+ * @mbid:  mblock id
+ */
+merr_t
+mblock_fset_seal(struct mblock_fset *mbfsp, uint64_t mbid);
+
+/**
+ * mblock_fset_spoil() - give pages a wrong checksum, see mpool_mblock_spoil()
+ *
+ * @mbfsp: mblock fileset handle
+ * @mbid:  mblock id
+ * @pg:    first page
+ * @cnt:   number of pages
+ */
+merr_t
+mblock_fset_spoil(struct mblock_fset *mbfsp, uint64_t mbid, uint32_t pg, uint32_t cnt);
+
+/**
  * mblock_fset_commit() - commit mblocks
  *
  * @mbfsp: mblock fileset handle
@@ -131,6 +151,12 @@ mblock_fset_read(
     const struct iovec *iov,
     int iovc,
     off_t off);
+
+/**
+ * mblock_fset_evict() - see mpool_mblock_evict()
+ */
+merr_t
+mblock_fset_evict(struct mblock_fset *mbfsp, uint64_t mbid, off_t off, size_t len);
 
 /**
  * mblock_fset_write_prep() - see mblock_write_prep()

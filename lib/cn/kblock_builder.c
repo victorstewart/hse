@@ -17,6 +17,7 @@
 #include <hse/ikvdb/limits.h>
 #include <hse/ikvdb/tuple.h>
 #include <hse/logging/logging.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/mpool/mpool.h>
 #include <hse/util/alloc.h>
 #include <hse/util/assert.h>
@@ -987,7 +988,7 @@ kbb_create(struct kblock_builder **builder_out, struct cn *cn, struct perfc_set 
     if (ev(err))
         goto err_exit1;
 
-    bld->max_size = props.mc_mblocksz;
+    bld->max_size = mblock_csum_data_max(props.mc_mblocksz);
 
     err = hlog_create(&bld->composite_hlog, HLOG_PRECISION);
     if (ev(err))
@@ -1139,7 +1140,7 @@ kbb_set_agegroup(struct kblock_builder *bld, enum hse_mclass_policy_age age)
     if (err)
         return err;
 
-    bld->max_size = props.mc_mblocksz;
+    bld->max_size = mblock_csum_data_max(props.mc_mblocksz);
 
     return err;
 }

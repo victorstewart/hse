@@ -628,27 +628,6 @@ static const struct param_spec pspecs[] = {
         },
     },
     {
-        .ps_name = "cn_kcachesz",
-        .ps_description = "max per-kvset key cache size (in bytes)",
-        .ps_flags = PARAM_EXPERIMENTAL,
-        .ps_type = PARAM_TYPE_U64,
-        .ps_offset = offsetof(struct kvs_rparams, cn_kcachesz),
-        .ps_size = PARAM_SZ(struct kvs_rparams, cn_kcachesz),
-        .ps_convert = param_default_converter,
-        .ps_validate = param_default_validator,
-        .ps_stringify = param_default_stringify,
-        .ps_jsonify = param_default_jsonify,
-        .ps_default_value = {
-            .as_uscalar = 1024 * 1024,
-        },
-        .ps_bounds = {
-            .as_uscalar = {
-                .ps_min = 0,
-                .ps_max = UINT64_MAX,
-            },
-        },
-    },
-    {
         .ps_name = "capped_evict_ttl",
         .ps_description = "",
         .ps_flags = PARAM_EXPERIMENTAL,

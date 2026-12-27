@@ -9,6 +9,7 @@
 #include <hse/error/merr.h>
 #include <hse/mpool/mpool_structs.h>
 
+struct damage;
 struct media_class;
 struct mpool_file;
 struct mpool;
@@ -38,6 +39,14 @@ mpool_mclass_handle(struct mpool *mp, enum hse_mclass mclass);
  */
 merr_t
 mpool_mclass_dirfd(struct mpool *mp, enum hse_mclass mclass, int *dirfd);
+
+/**
+ * mpool_damage_handle - return the damaged pages of an mpool
+ *
+ * @mp: mpool handle
+ */
+struct damage *
+mpool_damage_handle(struct mpool *mp);
 
 /**
  * mpool_mbio_enabled - check whether asynchronous mblock I/O is available

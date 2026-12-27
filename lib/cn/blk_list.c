@@ -19,6 +19,25 @@
 #include "blk_list.h"
 
 merr_t
+seal_mblocks(struct mpool *mp, const struct blk_list *blks)
+{
+    INVARIANT(mp);
+    INVARIANT(blks);
+
+    for (uint32_t i = 0; i < blks->idc; i++) {
+        merr_t err;
+
+        err = mpool_mblock_seal(mp, blks->idv[i]);
+        if (err) {
+            log_errx("Failed to seal mblock, blkid 0x%lx", err, blks->idv[i]);
+            return err;
+        }
+    }
+
+    return 0;
+}
+
+merr_t
 commit_mblock(struct mpool *mp, uint64_t mbid)
 {
     merr_t err;
@@ -42,6 +61,10 @@ commit_mblocks(struct mpool *mp, struct blk_list *blks)
 
     INVARIANT(mp);
     INVARIANT(blks);
+
+    err = seal_mblocks(mp, blks);
+    if (err)
+        return err;
 
     for (uint32_t i = 0; i < blks->idc; i++) {
         err = commit_mblock(mp, blks->idv[i]);

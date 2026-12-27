@@ -62,6 +62,24 @@ vbb_add_entry(
     uint *vbidxout,
     uint *vboffout);
 
+/**
+ * vbb_add_lost() - Reserve the space of a value that nobody can read any more.
+ * @bld:  builder handle
+ * @vlen: on-media length of the value
+ *
+ * The other arguments are the same as those of vbb_add_entry().  Who reads the value gets an
+ * error.
+ */
+/* MTF_MOCK */
+merr_t
+vbb_add_lost(
+    struct vblock_builder *bld,
+    const struct key_obj *kobj,
+    uint vlen,
+    uint64_t *vbidout,
+    uint *vbidxout,
+    uint *vboffout);
+
 /* MTF_MOCK */
 merr_t
 vbb_finish(struct vblock_builder *bld, struct blk_list *vblks, const struct key_obj *max_kobj);

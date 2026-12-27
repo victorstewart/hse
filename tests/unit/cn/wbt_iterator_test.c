@@ -192,7 +192,7 @@ MTF_DEFINE_UTEST_PREPOST(wbti_test, t_wbti_create_fail_nomem, pre, post)
 {
     merr_t err;
     struct wbti *wbti;
-    struct kvs_mblk_desc kbd;
+    struct kvs_mblk_desc kbd = {};
     struct wbt_desc desc;
     uint32_t cache_spill_wbt = 1;
 
@@ -201,7 +201,7 @@ MTF_DEFINE_UTEST_PREPOST(wbti_test, t_wbti_create_fail_nomem, pre, post)
 
     /* allocation failure */
     mapi_inject_once_ptr(mapi_idx_malloc, 1, NULL);
-    err = wbti_create(&wbti, kbd.map_base, &desc, 0, false, cache_spill_wbt);
+    err = wbti_create(&wbti, &kbd, &desc, 0, false, cache_spill_wbt);
     ASSERT_EQ(ENOMEM, merr_errno(err));
 }
 
@@ -236,7 +236,7 @@ t_iterate_helper(struct mtf_test_info *lcl_ti, struct test_kblock *kblock)
     inc = 1;
 
 reverse:
-    err = wbti_create(&wbti, kbd.map_base, &desc, 0, inc < 0, cache_spill_wbt);
+    err = wbti_create(&wbti, &kbd, &desc, 0, inc < 0, cache_spill_wbt);
     ASSERT_EQ(err, 0);
     ASSERT_TRUE(wbti);
 
@@ -249,7 +249,7 @@ reverse:
     wbti_destroy(wbti);
     wbti = 0;
 
-    err = wbti_create(&wbti, kbd.map_base, &desc, &seek, (inc < 1), cache_spill_wbt);
+    err = wbti_create(&wbti, &kbd, &desc, &seek, (inc < 1), cache_spill_wbt);
     ASSERT_EQ(err, 0);
     ASSERT_TRUE(wbti);
 
@@ -302,7 +302,7 @@ t_seek_helper(struct mtf_test_info *lcl_ti, struct test_kblock *kblock, bool rev
 {
     merr_t err;
     struct wbti *wbti;
-    struct kvs_mblk_desc kbd;
+    struct kvs_mblk_desc kbd = {};
     struct wbt_desc desc;
     struct kvs_ktuple seek;
     int exp, inc, idx, cnt;
@@ -336,7 +336,7 @@ t_seek_helper(struct mtf_test_info *lcl_ti, struct test_kblock *kblock, bool rev
         seek.kt_len = xlen;
     }
 
-    err = wbti_create(&wbti, kbd.map_base, &desc, &seek, reverse, cache_leaves);
+    err = wbti_create(&wbti, &kbd, &desc, &seek, reverse, cache_leaves);
     ASSERT_EQ(err, 0);
     ASSERT_TRUE(wbti);
 

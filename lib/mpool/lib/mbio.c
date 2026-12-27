@@ -165,7 +165,8 @@ mbio_req_complete(struct mpool_mbio *mbio, struct mbio_req *req, int res)
         err = mbio_req_continue(req, ev(res < 0) ? 0 : res);
 
     if (err) {
-        mbio->err = mbio->err ?: err;
+        if (req->write)
+            mbio->err = mbio->err ?: err;
         req->tag->err = req->tag->err ?: err;
     } else if (req->io.mbfp && req->write) {
         mblock_file_written(req->io.mbfp);

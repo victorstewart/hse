@@ -36,6 +36,7 @@ pre(struct mtf_test_info *info)
 {
     mapi_inject(mapi_idx_mpool_mblock_delete, 0);
     mapi_inject(mapi_idx_mpool_mblock_commit, 0);
+    mapi_inject(mapi_idx_mpool_mblock_seal, 0);
     return 0;
 }
 

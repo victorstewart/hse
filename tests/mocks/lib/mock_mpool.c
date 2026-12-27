@@ -124,6 +124,18 @@ _mpool_mblock_props_get(struct mpool *mp, uint64_t objid, struct mblock_props *p
 }
 
 static merr_t
+_mpool_mblock_seal(struct mpool *mp, uint64_t id)
+{
+    return 0;
+}
+
+static merr_t
+_mpool_mblock_spoil(struct mpool *mp, uint64_t id, uint32_t pg, uint32_t cnt)
+{
+    return 0;
+}
+
+static merr_t
 _mpool_mblock_commit(struct mpool *mp, uint64_t id)
 {
     return 0;
@@ -681,6 +693,8 @@ mock_mpool_set(void)
     mock_mpool_unset();
 
     MOCK_SET(mpool, _mpool_mblock_alloc);
+    MOCK_SET(mpool, _mpool_mblock_seal);
+    MOCK_SET(mpool, _mpool_mblock_spoil);
     MOCK_SET(mpool, _mpool_mblock_commit);
     MOCK_SET(mpool, _mpool_mblock_delete);
     MOCK_SET(mpool, _mpool_mblock_props_get);
@@ -709,6 +723,8 @@ mock_mpool_unset(void)
     int i;
 
     MOCK_UNSET(mpool, _mpool_mblock_alloc);
+    MOCK_UNSET(mpool, _mpool_mblock_seal);
+    MOCK_UNSET(mpool, _mpool_mblock_spoil);
     MOCK_UNSET(mpool, _mpool_mblock_commit);
     MOCK_UNSET(mpool, _mpool_mblock_delete);
     MOCK_UNSET(mpool, _mpool_mblock_props_get);

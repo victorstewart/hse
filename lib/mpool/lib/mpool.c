@@ -26,6 +26,7 @@
 #include <hse/util/page.h>
 #include <hse/util/workqueue.h>
 
+#include "damage.h"
 #include "mblock_file.h"
 #include "mblock_fset.h"
 #include "mpool_internal.h"
@@ -34,6 +35,7 @@
  * struct mpool - mpool handle
  *
  * @mc:   media class handles
+ * @damage: damaged pages
  * @home: kvdb home
  *
  * [HSE_REVISIT]: Remove home member when logging is reworked
@@ -41,6 +43,7 @@
 struct mpool {
     struct media_class *mc[HSE_MCLASS_COUNT];
     bool mbio_enabled;
+    struct damage damage;
     const char home[]; /* flexible array */
 };
 
@@ -357,6 +360,7 @@ mpool_open(
 
     strcpy((char *)mp->home, home);
     mp->mbio_enabled = rparams->io_uring && mbio_supported();
+    damage_init(&mp->damage);
 
     for (i = HSE_MCLASS_BASE; i < HSE_MCLASS_COUNT; i++) {
         struct mclass_params mcp = { 0 };
@@ -386,6 +390,7 @@ mpool_open(
             goto errout;
 
         mcp.lazysync = mp->mbio_enabled && i != HSE_MCLASS_PMEM;
+        mcp.csum = !rparams->csum_disable;
 
         err = mpool_mclass_open(mp, i, &mcp, oflags, &mp->mc[i]);
         if (err)
@@ -400,6 +405,7 @@ errout:
     while (i-- > HSE_MCLASS_BASE)
         mclass_close(mp->mc[i]);
 
+    damage_fini(&mp->damage);
     free(mp);
 
     return err;
@@ -421,6 +427,7 @@ mpool_close(struct mpool *mp)
         }
     }
 
+    damage_fini(&mp->damage);
     free(mp);
 
     return err;
@@ -548,6 +555,12 @@ mpool_mclass_handle(struct mpool *mp, enum hse_mclass mclass)
         return NULL;
 
     return mp->mc[mclass];
+}
+
+struct damage *
+mpool_damage_handle(struct mpool *mp)
+{
+    return &mp->damage;
 }
 
 bool

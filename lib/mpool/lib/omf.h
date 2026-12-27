@@ -356,24 +356,34 @@ OMF_GET_VER(struct mblock_oid_omf_v1, mblk_rsvd2, 64, v1);
 /**
  * struct mblock_oid_omf - per mblock OMF
  *
- * @mblk_id:   mblock ID
- * @mblk_rsvd: reserved
- * @mblk_wlen: mblock write length
- * @mblk_crc:  crc
+ * @mblk_id:        mblock ID
+ * @mblk_wlen:      mblock write length
+ * @mblk_csum_pg:   first page of the checksum table
+ * @mblk_csum_type: type of the checksums, MBLOCK_CSUM_NONE if there is no table
+ * @mblk_rsvd:      reserved
+ * @mblk_csum_seed: seed of the checksums
+ * @mblk_crc:       crc
+ *
+ * The fields of the checksums were reserved in earlier versions, which write zeroes and
+ * ignore what they read.  See mblock_csum.h.
  */
 struct mblock_oid_omf {
     uint64_t mblk_id;
     uint32_t mblk_wlen;
-    uint32_t mblk_rsvd1;
-    uint64_t mblk_rsvd2;
+    uint16_t mblk_csum_pg;
+    uint8_t mblk_csum_type;
+    uint8_t mblk_rsvd;
+    uint64_t mblk_csum_seed;
     uint64_t mblk_crc;
 } HSE_PACKED;
 
 /* Define set/get methods for mblock_oid_omf */
 OMF_SETGET(struct mblock_oid_omf, mblk_id, 64);
 OMF_SETGET(struct mblock_oid_omf, mblk_wlen, 32);
-OMF_SETGET(struct mblock_oid_omf, mblk_rsvd1, 32);
-OMF_SETGET(struct mblock_oid_omf, mblk_rsvd2, 64);
+OMF_SETGET(struct mblock_oid_omf, mblk_csum_pg, 16);
+OMF_SETGET(struct mblock_oid_omf, mblk_csum_type, 8);
+OMF_SETGET(struct mblock_oid_omf, mblk_rsvd, 8);
+OMF_SETGET(struct mblock_oid_omf, mblk_csum_seed, 64);
 OMF_SETGET(struct mblock_oid_omf, mblk_crc, 64);
 
 #define MBLOCK_METAOID_LEN (sizeof(struct mblock_oid_omf))

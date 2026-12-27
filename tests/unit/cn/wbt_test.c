@@ -219,7 +219,7 @@ cursor_verify(
 
         kvs_ktuple_init_nohash(&kt, k->kdata, k->klen);
 
-        err = wbti_create(&wbti, kbd.map_base, &wbd, &kt, reverse, false);
+        err = wbti_create(&wbti, &kbd, &wbd, &kt, reverse, false);
         ASSERT_EQ_RET(0, err, 1);
 
         /* Get the node prefix only after having called wbti_next(). This is
@@ -273,7 +273,7 @@ step_verify(
     do {
         ASSERT_LT(node, wbd->wbd_n_pages);
         ASSERT_LT(steps++, 20);
-        more = wbtr_step(kbd->map_base, wbd, kt, &node, &kmd_off);
+        more = wbtr_step(kbd, wbd, kt, &node, &kmd_off);
     } while (more && !kmd_off);
 
     ASSERT_EQ(found, more);
@@ -321,7 +321,7 @@ get_verify(struct mtf_test_info *lcl_ti, void *tree, struct wbt_hdr_omf *hdr, st
         key2kobj(&ko_ref, k->kdata, k->klen);
 
         lookup_res = NOT_FOUND;
-        err = wbtr_read_vref(kbd.map_base, &wbd, &kt, 1, &lookup_res, NULL, &vref);
+        err = wbtr_read_vref(&kbd, &wbd, &kt, 1, &lookup_res, NULL, &vref);
         ASSERT_EQ_RET(0, err, 1);
 
         found = ref_tree_get(rtree, k->kdata, k->klen);
@@ -343,7 +343,7 @@ get_verify(struct mtf_test_info *lcl_ti, void *tree, struct wbt_hdr_omf *hdr, st
                     continue;
 
                 lookup_res = NOT_FOUND;
-                err = wbtr_read_vref(kbd.map_base, &wbd, &kt, 1, &lookup_res, NULL, &vref);
+                err = wbtr_read_vref(&kbd, &wbd, &kt, 1, &lookup_res, NULL, &vref);
                 ASSERT_EQ_RET(0, err, 1);
                 step_verify(lcl_ti, &kbd, &wbd, &kt, lookup_res == FOUND_VAL, &vref);
             }

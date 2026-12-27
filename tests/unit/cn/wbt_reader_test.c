@@ -101,7 +101,7 @@ t_wbtr_read_vref_helper(struct mtf_test_info *lcl_ti, const char *kblock_image_f
         ktuple.kt_len = strlen(keybuf);
         ktuple.kt_data = keybuf;
 
-        wbtr_read_vref(blkdesc.map_base, &desc, &ktuple, seqno, &lookup_res, NULL, &vref);
+        wbtr_read_vref(&blkdesc, &desc, &ktuple, seqno, &lookup_res, NULL, &vref);
         if (i < nkeys)
             ASSERT_EQ(FOUND_VAL, lookup_res);
         else
@@ -117,7 +117,7 @@ t_wbtr_read_vref_helper(struct mtf_test_info *lcl_ti, const char *kblock_image_f
     ktuple.kt_hash = 0;
     ktuple.kt_len = -1 * strlen(keybuf);
     ktuple.kt_data = keybuf;
-    err = wbti_create(&wbti, blkdesc.map_base, &desc, &ktuple, false, false);
+    err = wbti_create(&wbti, &blkdesc, &desc, &ktuple, false, false);
     ASSERT_EQ(0, err);
 
     int cnt = 0;

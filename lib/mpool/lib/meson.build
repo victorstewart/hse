@@ -3,11 +3,13 @@
 # SPDX-FileCopyrightText: Copyright 2021 Micron Technology, Inc.
 
 mpool_sources = files(
+    'damage.c',
     'io_sync.c',
     'omf.c',
     'mpool.c',
     'mclass.c',
     'mblock.c',
+    'mblock_csum.c',
     'mcache.c',
     'mblock_fset.c',
     'mblock_file.c',

@@ -327,6 +327,7 @@ kvset_lookup_val(struct kvset *kvset, struct kvs_vtuple_ref *vref, struct kvs_bu
  * kvset_val_addr() - find out what kvset_lookup_val() reads from the memory map
  * @vbufsz: size of the buffer for the value
  * @len:    (output) number of bytes
+ * @md:     (output) descriptor of the vblock
  *
  * Return: address, NULL if it reads nothing from the memory map of a vblock.
  */
@@ -335,7 +336,8 @@ kvset_val_addr(
     struct kvset *kvset,
     const struct kvs_vtuple_ref *vref,
     uint32_t vbufsz,
-    size_t *len);
+    size_t *len,
+    const struct kvs_mblk_desc **md);
 
 /**
  * struct kvset_walk - the path of a key through the index of a kvset
@@ -344,6 +346,7 @@ kvset_val_addr(
  * @kw_bloom: true if at the bloom filter, false if at a wbtree node
  * @kw_hash:  hash of the key for the bloom filter
  * @kw_addr:  memory-mapped address of what the next step reads, NULL if nothing
+ * @kw_md:    descriptor of the kblock
  */
 struct kvset_walk {
     uint32_t kw_kblk;
@@ -351,11 +354,12 @@ struct kvset_walk {
     bool kw_bloom;
     uint64_t kw_hash;
     const void *kw_addr;
+    const struct kvs_mblk_desc *kw_md;
 };
 
 enum kvset_walk_res {
     KVSET_WALK_MORE, /* go on with the next step */
-    KVSET_WALK_MISS, /* the kvset does not have the key */
+    KVSET_WALK_MISS, /* the kvset does not have the key, or is damaged */
     KVSET_WALK_HIT,  /* the kvset has the key, its metadata is at @kw_addr */
 };
 
@@ -459,6 +463,11 @@ kvset_stats(const struct kvset *ks, struct kvset_stats *stats);
 const struct kvset_stats *
 kvset_statsp(const struct kvset *ks);
 
+/**
+ * kvset_get_hlog() - get the registers from which to estimate the number of unique keys
+ *
+ * Return: NULL if they are damaged
+ */
 /* MTF_MOCK */
 uint8_t *
 kvset_get_hlog(struct kvset *km);
@@ -600,6 +609,12 @@ kvset_iter_val_get(
     uint *vlen,
     uint *complen);
 
+/**
+ * kvset_iter_next_vref() - get the next version of a key
+ *
+ * Return: false if there are no more, or if it can't be read.  In the latter case it
+ * sets kvi_err of the iterator, which then doesn't advance any more.
+ */
 /* MTF_MOCK */
 bool
 kvset_iter_next_vref(
@@ -661,6 +676,18 @@ kvset_iter_next_val_direct(
     void *vdata,
     uint vlen,
     uint bufsz);
+
+/**
+ * kvset_iter_val_is_lost() - whether nobody can get a value back, see mblk_is_lost()
+ * @handle: handle to kv iterator
+ * @vbidx:  position of the value
+ * @vboff:  position of the value
+ * @len:    length on media
+ * @lost:   (output)
+ */
+/* MTF_MOCK */
+merr_t
+kvset_iter_val_is_lost(struct kv_iterator *handle, uint vbidx, uint vboff, uint len, bool *lost);
 
 /**
  * vgmap_alloc() - Allocates a vgroup map

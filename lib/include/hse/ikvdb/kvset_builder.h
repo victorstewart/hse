@@ -84,6 +84,22 @@ kvset_builder_add_val(
     uint64_t seq,
     uint complen);
 
+/**
+ * kvset_builder_add_lost_val() - add a value that nobody can read any more
+ * @vlen:    length of the uncompressed value
+ * @complen: length of the compressed value, 0 if it is not compressed
+ *
+ * It keeps its place, such that a reader gets an error rather than an older value.
+ */
+/* MTF_MOCK */
+merr_t
+kvset_builder_add_lost_val(
+    struct kvset_builder *self,
+    const struct key_obj *kobj,
+    uint vlen,
+    uint64_t seq,
+    uint complen);
+
 /* MTF_MOCK */
 merr_t
 kvset_builder_add_vref(

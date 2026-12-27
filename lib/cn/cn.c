@@ -385,6 +385,18 @@ cn_mblocks_commit(
     merr_t err = 0;
     uint32_t i;
 
+    /* Write all checksums first, such that the commits can share syncs. */
+    for (i = 0; i < num_lists; i++) {
+        if (list[i].hblk_id)
+            err = mpool_mblock_seal(mp, list[i].hblk_id);
+        if (!err)
+            err = seal_mblocks(mp, &list[i].kblks);
+        if (!err && mutation != CN_MUT_KCOMPACT)
+            err = seal_mblocks(mp, &list[i].vblks);
+        if (ev(err))
+            return err;
+    }
+
     for (i = 0; i < num_lists; i++) {
         /* This check is similar to the check in commit_mblocks() where the
          * bounds on the for loop uses the block count of the block list. Here

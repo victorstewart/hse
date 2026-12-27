@@ -20,6 +20,7 @@
 #include <hse/ikvdb/mclass_policy.h>
 #include <hse/ikvdb/tuple.h>
 #include <hse/logging/logging.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/mpool/mpool.h>
 #include <hse/util/alloc.h>
 #include <hse/util/assert.h>
@@ -44,6 +45,17 @@
 #define WBUF_CNT_ASYNC 5
 
 /**
+ * struct vblock_lost - pages of a vblock that stand for a lost value
+ *
+ * @pg:  first page
+ * @cnt: number of pages
+ */
+struct vblock_lost {
+    uint32_t pg;
+    uint32_t cnt;
+};
+
+/**
  * struct vblock_builder - create vblocks from a stream of values
  * @mp:        mpool handle
  * @pc:        performance counters
@@ -61,6 +73,8 @@
  *             is the number of bytes written to the vblock before committing it
  * @destruct:  if true, vlbock builder is ready to be destroyed
  * @mblocksz:  mblock size of specified media class
+ * @lostv:     pages in the current vblock whose values nobody could read
+ * @lostc:     number of items in @lostv
  * @cur_minklen: min key length
  * @cur_minkey:  a copy of the min key referencing this vblock
  *
@@ -119,6 +133,8 @@ struct vblock_builder {
     uint64_t vgroup;
     uint64_t tot_vlen;
     bool destruct;
+    struct vblock_lost *lostv;
+    uint32_t lostc;
     uint32_t cur_minklen;
     char cur_minkey[HSE_KVS_KEY_LEN_MAX];
 };
@@ -171,7 +187,7 @@ vblock_start(struct vblock_builder *bld, const struct key_obj *min_kobj)
     if (stats)
         count_ops(&stats->ms_vblk_alloc, 1, mbprop.mpr_alloc_cap, get_time_ns() - tstart);
 
-    assert(mbprop.mpr_alloc_cap == bld->max_size);
+    assert(mblock_csum_data_max(mbprop.mpr_alloc_cap) == bld->max_size);
 
     err = blk_list_append(&bld->vblk_list, blkid);
     if (err) {
@@ -285,6 +301,10 @@ vblock_finish(struct vblock_builder *bld, const struct key_obj *max_kobj)
         bld->tot_vlen += (bld->wbuf_len - VBLOCK_FOOTER_LEN);
     bld->wbuf_len = buflen;
 
+    for (uint i = 0; i < bld->lostc && !err; i++)
+        err = mpool_mblock_spoil(bld->mp, bld->blkid, bld->lostv[i].pg, bld->lostv[i].cnt);
+    bld->lostc = 0;
+
     bld->blkid = 0;
 
     return err;
@@ -306,6 +326,72 @@ vblock_wait(struct vblock_builder *bld)
     }
 
     return err;
+}
+
+/* Make sure that there is a vblock with room for a value */
+static merr_t
+vblock_reserve(struct vblock_builder *bld, const struct key_obj *kobj, uint len)
+{
+    merr_t err;
+
+    if (HSE_UNLIKELY(!vblock_has_room(bld, len))) {
+        err = vblock_finish(bld, kobj);
+        if (ev(err))
+            return err;
+    }
+
+    if (HSE_UNLIKELY(!bld->blkid)) {
+        err = vblock_start(bld, kobj);
+        if (ev(err))
+            return err;
+    }
+
+    assert(bld->blkid);
+    assert(vblock_has_room(bld, len));
+
+    return 0;
+}
+
+/* Add data to the vblock, or zeros if @data is NULL */
+static merr_t
+vblock_append(struct vblock_builder *bld, const void *data, uint len)
+{
+    uint off = 0;
+
+    while (off < len) {
+        uint space, bytes;
+        merr_t err;
+
+        assert(bld->wbuf_off < bld->wbuf_len);
+
+        /* Copy whatever fits into the write buffer. */
+        space = bld->wbuf_len - bld->wbuf_off;
+        bytes = len - off;
+        if (bytes > space)
+            bytes = space;
+
+        if (HSE_LIKELY(data))
+            memcpy(bld->wbuf + bld->wbuf_off, data + off, bytes);
+        else
+            memset(bld->wbuf + bld->wbuf_off, 0, bytes);
+
+        bld->wbuf_off += bytes;
+        off += bytes;
+
+        /* Issue write if buffer is full. */
+        if (bld->wbuf_off == bld->wbuf_len) {
+            err = vblock_write(bld);
+            if (ev(err))
+                return err;
+            bld->tot_vlen += bld->wbuf_len;
+        }
+    }
+
+    assert(bld->wbuf_off < bld->wbuf_len);
+
+    bld->vblk_off += len;
+
+    return 0;
 }
 
 /* Create a vblock builder */
@@ -357,7 +443,7 @@ vbb_create(
         return err;
     }
 
-    bld->max_size = props.mc_mblocksz;
+    bld->max_size = mblock_csum_data_max(props.mc_mblocksz);
 
     *builder_out = bld;
 
@@ -376,6 +462,7 @@ vbb_destroy(struct vblock_builder *bld)
 
     delete_mblocks(bld->mp, &bld->vblk_list);
     blk_list_free(&bld->vblk_list);
+    free(bld->lostv);
 
     vlb_free(bld->wbufv, bld->wbufc * WBUF_LEN_MAX + sizeof(*bld));
 }
@@ -392,7 +479,6 @@ vbb_add_entry(
     uint *vboffout)
 {
     merr_t err;
-    uint voff, space, bytes;
 
     assert(!bld->destruct);
 
@@ -400,54 +486,69 @@ vbb_add_entry(
     assert(vlen);
     assert(vlen <= HSE_KVS_VALUE_LEN_MAX);
 
-    if (HSE_UNLIKELY(!vblock_has_room(bld, vlen))) {
-        err = vblock_finish(bld, kobj);
-        if (ev(err))
-            return err;
-    }
-
-    if (HSE_UNLIKELY(!bld->blkid)) {
-        err = vblock_start(bld, kobj);
-        if (ev(err))
-            return err;
-        assert(vblock_has_room(bld, vlen));
-    }
-
-    assert(bld->blkid);
-
-    voff = 0;
-
-    while (voff < vlen) {
-
-        assert(bld->wbuf_off < bld->wbuf_len);
-
-        /* Copy whatever fits into the write buffer. */
-        space = bld->wbuf_len - bld->wbuf_off;
-        bytes = vlen - voff;
-        if (bytes > space)
-            bytes = space;
-
-        memcpy(bld->wbuf + bld->wbuf_off, vdata + voff, bytes);
-
-        bld->wbuf_off += bytes;
-        voff += bytes;
-
-        /* Issue write if buffer is full. */
-        if (bld->wbuf_off == bld->wbuf_len) {
-            err = vblock_write(bld);
-            if (ev(err))
-                return err;
-            bld->tot_vlen += bld->wbuf_len;
-        }
-    }
-
-    assert(bld->wbuf_off < bld->wbuf_len);
+    err = vblock_reserve(bld, kobj, vlen);
+    if (ev(err))
+        return err;
 
     *vboffout = bld->vblk_off;
     *vbidxout = bld->vblk_list.idc - 1;
     *vbidout = bld->vblk_list.idv[*vbidxout];
 
-    bld->vblk_off += vlen;
+    err = vblock_append(bld, vdata, vlen);
+    if (ev(err))
+        return err;
+
+    bld->vsize += vlen;
+
+    return 0;
+}
+
+merr_t
+vbb_add_lost(
+    struct vblock_builder *bld,
+    const struct key_obj *kobj,
+    uint vlen,
+    uint64_t *vbidout,
+    uint *vbidxout,
+    uint *vboffout)
+{
+    const uint len = PAGE_ALIGN(vlen);
+    struct vblock_lost *lost;
+    merr_t err;
+    uint pad;
+
+    assert(!bld->destruct);
+    assert(vlen);
+    assert(vlen <= HSE_KVS_VALUE_LEN_MAX);
+
+    /* It must not share a page with other values. */
+    pad = PAGE_ALIGN(bld->vblk_off) - bld->vblk_off;
+    err = vblock_reserve(bld, kobj, pad + len);
+    if (ev(err))
+        return err;
+
+    pad = PAGE_ALIGN(bld->vblk_off) - bld->vblk_off;
+    err = vblock_append(bld, NULL, pad);
+    if (ev(err))
+        return err;
+
+    *vboffout = bld->vblk_off;
+    *vbidxout = bld->vblk_list.idc - 1;
+    *vbidout = bld->vblk_list.idv[*vbidxout];
+
+    lost = realloc(bld->lostv, (bld->lostc + 1) * sizeof(*lost));
+    if (ev(!lost))
+        return merr(ENOMEM);
+
+    bld->lostv = lost;
+    lost += bld->lostc++;
+    lost->pg = bld->vblk_off / PAGE_SIZE;
+    lost->cnt = len / PAGE_SIZE;
+
+    err = vblock_append(bld, NULL, len);
+    if (ev(err))
+        return err;
+
     bld->vsize += vlen;
 
     return 0;
@@ -499,7 +600,7 @@ vbb_set_agegroup(struct vblock_builder *bld, enum hse_mclass_policy_age age)
         return err;
     }
 
-    bld->max_size = props.mc_mblocksz;
+    bld->max_size = mblock_csum_data_max(props.mc_mblocksz);
 
     return 0;
 }

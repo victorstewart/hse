@@ -20,6 +20,7 @@
  */
 
 struct kv_iterator;
+struct kvs_mblk_desc;
 
 #define kvset_cursor_es_h2r(handle) container_of(handle, struct kv_iterator, kvi_es)
 
@@ -29,9 +30,14 @@ struct kv_iterator_ops {
 
 /* Context for iterating over values associated with a key.
  * "vctx" is short for "value context".
+ *
+ * @md is NULL if @kmd is in a buffer whose data has been checked, else it is the mblock
+ * that has @kmd, and @kmd_end is the end of the metadata in it.
  */
 struct kvset_iter_vctx {
     const void *kmd;
+    const void *kmd_end;
+    const struct kvs_mblk_desc *md;
     uint64_t dgen;
     size_t off;
     uint nvals;

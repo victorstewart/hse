@@ -27,6 +27,11 @@ delete_mblock(struct mpool *mp, uint64_t mbid);
 void
 delete_mblocks(struct mpool *mp, struct blk_list *blk);
 
+/* See mpool_mblock_seal(). */
+/* MTF_MOCK */
+merr_t
+seal_mblocks(struct mpool *mp, const struct blk_list *blk);
+
 /* MTF_MOCK */
 merr_t
 commit_mblock(struct mpool *mp, uint64_t mbid);

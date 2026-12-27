@@ -113,7 +113,7 @@ hbr_read_vgroup_map(const struct kvs_mblk_desc *hbd, struct vgmap *vgmap, bool *
  * @param[out] ptree start of ptree region
  * @param[out] ptree_pgc number of ptree pages
  */
-void
+merr_t
 hbr_read_ptree(
     const struct kvs_mblk_desc *hbd,
     const struct wbt_desc *ptd,

@@ -66,8 +66,6 @@ struct kvs_rparams {
     uint64_t cn_bloom_prob;
     uint64_t cn_bloom_capped;
 
-    uint64_t cn_kcachesz;
-
     uint64_t capped_evict_ttl;
 
     struct {

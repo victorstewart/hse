@@ -13,6 +13,7 @@
 #include <hse/ikvdb/limits.h>
 #include <hse/ikvdb/tuple.h>
 #include <hse/logging/logging.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/util/page.h>
 
 #include <hse/test/mock/alloc_tester.h>
@@ -188,6 +189,15 @@ MTF_DEFINE_UTEST_PRE(test, t_vbb_finish_empty1, test_setup)
     vbb_destroy(vbb);
 }
 
+#define VBLOCK_DATA_MAX (mblock_csum_data_max(MPOOL_MBLOCK_SIZE_DEFAULT) - VBLOCK_FOOTER_LEN)
+
+/* The mocked mblock only has the last write, and each write but the last has 1 MiB. */
+static off_t
+footer_offset(size_t data_len)
+{
+    return PAGE_ALIGN(data_len) % (1024 * 1024);
+}
+
 static void
 verify_vblock_footer(struct mtf_test_info *lcl_ti, uint64_t blkid, off_t off)
 {
@@ -232,7 +242,7 @@ MTF_DEFINE_UTEST_PRE(test, t_vbb_finish_exact, test_setup)
     ASSERT_EQ(err, 0);
     ASSERT_GE(blks.idc, 1);
 
-    verify_vblock_footer(lcl_ti, blks.idv[0], HSE_KVS_VALUE_LEN_MAX - VBLOCK_FOOTER_LEN);
+    verify_vblock_footer(lcl_ti, blks.idv[0], footer_offset(VBLOCK_DATA_MAX));
 
     blk_list_free(&blks);
     vbb_destroy(vbb);
@@ -324,7 +334,7 @@ MTF_DEFINE_UTEST_PRE(test, t_vbb_add_entry_exact, test_setup)
     ASSERT_EQ(err, 0);
     ASSERT_EQ(blks.idc, 2); /* verify 1 vblock */
 
-    verify_vblock_footer(lcl_ti, blks.idv[0], HSE_KVS_VALUE_LEN_MAX - VBLOCK_FOOTER_LEN);
+    verify_vblock_footer(lcl_ti, blks.idv[0], footer_offset(VBLOCK_DATA_MAX));
     verify_vblock_footer(lcl_ti, blks.idv[1], PAGE_SIZE);
 
     blk_list_free(&blks);
@@ -511,7 +521,7 @@ fill_exact(struct mtf_test_info *lcl_ti, struct vblock_builder *vbb, uint space,
 {
     merr_t err = 0;
     uint vlen_max = HSE_KVS_VALUE_LEN_MAX;
-    uint avail = MPOOL_MBLOCK_SIZE_DEFAULT - VBLOCK_FOOTER_LEN - space;
+    uint avail = VBLOCK_DATA_MAX - space;
     uint vlen;
 
     while (avail > 0) {
@@ -536,7 +546,7 @@ run_test_case(struct mtf_test_info *lcl_ti, enum test_case tc, size_t n_vblocks)
     struct blk_list blks;
     struct vblock_builder *vbb = 0;
 
-    const size_t mblock_size = MPOOL_MBLOCK_SIZE_DEFAULT;
+    const size_t mblock_size = mblock_csum_data_max(MPOOL_MBLOCK_SIZE_DEFAULT);
     const size_t vblock_ftr_size = VBLOCK_FOOTER_LEN;
     const size_t avail_mblock_size = mblock_size - vblock_ftr_size;
     const size_t vlen = 50 * 1000;
@@ -573,7 +583,7 @@ run_test_case(struct mtf_test_info *lcl_ti, enum test_case tc, size_t n_vblocks)
         ASSERT_EQ_RET(blks.idc, n_vblocks, 1);
         for (uint32_t i = 0; i < n_vblocks; i++) {
             ASSERT_EQ_RET(blks.idv[i], MPM_MBLOCK_ID_BASE + i, 1);
-            verify_vblock_footer(lcl_ti, blks.idv[i], HSE_KVS_VALUE_LEN_MAX - VBLOCK_FOOTER_LEN);
+            verify_vblock_footer(lcl_ti, blks.idv[i], footer_offset(values_per_mblock * vlen));
         }
 
         blk_list_free(&blks);

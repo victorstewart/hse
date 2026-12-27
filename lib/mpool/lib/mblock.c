@@ -4,6 +4,7 @@
  */
 
 #include <hse/logging/logging.h>
+#include <hse/mpool/mpool_damage.h>
 #include <hse/util/event_counter.h>
 
 #include "mblock_file.h"
@@ -42,6 +43,36 @@ mpool_mblock_alloc(
     }
 
     return err;
+}
+
+merr_t
+mpool_mblock_seal(struct mpool *mp, uint64_t mbid)
+{
+    struct media_class *mc;
+
+    if (!mp)
+        return merr(EINVAL);
+
+    mc = mpool_mclass_handle(mp, mcid_to_mclass(mclassid(mbid)));
+    if (!mc)
+        return merr(ENOENT);
+
+    return mblock_fset_seal(mclass_fset(mc), mbid);
+}
+
+merr_t
+mpool_mblock_spoil(struct mpool *mp, uint64_t mbid, uint32_t pg, uint32_t cnt)
+{
+    struct media_class *mc;
+
+    if (!mp)
+        return merr(EINVAL);
+
+    mc = mpool_mclass_handle(mp, mcid_to_mclass(mclassid(mbid)));
+    if (!mc)
+        return merr(ENOENT);
+
+    return mblock_fset_spoil(mclass_fset(mc), mbid, pg, cnt);
 }
 
 merr_t
@@ -136,6 +167,21 @@ mpool_mblock_read(struct mpool *mp, uint64_t mbid, const struct iovec *iov, int 
         return merr(ENOENT);
 
     return mblock_fset_read(mclass_fset(mc), mbid, iov, iovc, off);
+}
+
+merr_t
+mpool_mblock_evict(struct mpool *mp, uint64_t mbid, off_t off, size_t len)
+{
+    struct media_class *mc;
+
+    if (!mp)
+        return merr(EINVAL);
+
+    mc = mpool_mclass_handle(mp, mcid_to_mclass(mclassid(mbid)));
+    if (!mc)
+        return merr(ENOENT);
+
+    return mblock_fset_evict(mclass_fset(mc), mbid, off, len);
 }
 
 merr_t

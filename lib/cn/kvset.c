@@ -244,6 +244,11 @@ kvset_hblk_init(
     if (ev(err))
         return err;
 
+    /* No other part of the header is needed later on. */
+    err = mblk_check(hbd, hbd->map_base, HBLOCK_HDR_LEN);
+    if (ev(err))
+        return err;
+
     err = hbr_read_seqno_range(hbd, &blk->kh_seqno_min, &blk->kh_seqno_max);
     if (ev(err))
         return err;
@@ -273,8 +278,14 @@ kvset_hblk_init(
     }
 
     if (omf_hbh_max_pfx_len(hbd->map_base)) {
-        blk->kh_pfx_max = hbd->map_base + omf_hbh_max_pfx_off(hbd->map_base);
         blk->kh_pfx_max_len = omf_hbh_max_pfx_len(hbd->map_base);
+        if (ev(blk->kh_pfx_max_len > sizeof(blk->kh_pfx_buf[0]))) {
+            vgmap_free(vgmap);
+            return merr(EPROTO);
+        }
+        blk->kh_pfx_max = memcpy(
+            blk->kh_pfx_buf[0], hbd->map_base + omf_hbh_max_pfx_off(hbd->map_base),
+            blk->kh_pfx_max_len);
         key_disc_init(blk->kh_pfx_max, blk->kh_pfx_max_len, &blk->kh_pfx_max_disc);
     } else {
         blk->kh_pfx_max = NULL;
@@ -283,8 +294,14 @@ kvset_hblk_init(
     }
 
     if (omf_hbh_min_pfx_len(hbd->map_base)) {
-        blk->kh_pfx_min = hbd->map_base + omf_hbh_min_pfx_off(hbd->map_base);
         blk->kh_pfx_min_len = omf_hbh_min_pfx_len(hbd->map_base);
+        if (ev(blk->kh_pfx_min_len > sizeof(blk->kh_pfx_buf[1]))) {
+            vgmap_free(vgmap);
+            return merr(EPROTO);
+        }
+        blk->kh_pfx_min = memcpy(
+            blk->kh_pfx_buf[1], hbd->map_base + omf_hbh_min_pfx_off(hbd->map_base),
+            blk->kh_pfx_min_len);
         key_disc_init(blk->kh_pfx_min, blk->kh_pfx_min_len, &blk->kh_pfx_min_disc);
     } else {
         blk->kh_pfx_min = NULL;
@@ -306,6 +323,10 @@ kvset_kblk_init(struct kvs_rparams *rp, struct mpool *ds, uint64_t mbid, struct 
     merr_t err;
 
     err = mblk_mmap(ds, mbid, kbd);
+    if (ev(err))
+        return err;
+
+    err = mblk_check(kbd, kbd->map_base, KBLOCK_HDR_LEN);
     if (ev(err))
         return err;
 
@@ -333,8 +354,8 @@ kvset_kblk_init(struct kvs_rparams *rp, struct mpool *ds, uint64_t mbid, struct 
     p->kb_klen_min = omf_kbh_min_klen(hdr);
 
     /* If the combined key lengths are short we can cache them nearby
-     * in p->kb_ksmall.  Otherwise the caller may try to pack them into
-     * a larger outboard buffer (i.e., kvset->ks_klarge).
+     * in p->kb_ksmall.  Otherwise the caller packs them into a larger
+     * outboard buffer (i.e., kvset->ks_klarge).
      */
     if (sizeof(p->kb_ksmall) >= p->kb_klen_max + p->kb_klen_min) {
         p->kb_koff_max = memcpy(p->kb_ksmall, p->kb_koff_max, p->kb_klen_max);
@@ -520,18 +541,20 @@ kvset_open2(
 
     /* Cache the large min/max keys from all the kblocks into a packed
      * buffer to avoid having to reference their memory mapped header
-     * to find them.  The malloc here might be very large and hence
-     * fail (esp. in the kernel), but that's ok because we'll simply
-     * fall back to using the keys in the memory mapped header.
+     * to find them.  Nobody would check the header then, see mblk_check().
      */
-    kcachesz = min(kcachesz, rp->cn_kcachesz);
     if (kcachesz > 0) {
         uint8_t *dst;
 
         dst = malloc(kcachesz);
+        if (ev(!dst)) {
+            err = merr(ENOMEM);
+            goto err_exit;
+        }
+
         ks->ks_klarge = dst;
 
-        for (uint32_t i = dst ? 0 : UINT32_MAX; i < n_kblks; ++i) {
+        for (uint32_t i = 0; i < n_kblks; ++i) {
             struct kvset_kblk *kb = ks->ks_kblks + i;
 
             /* Ignore these keys if they've already been cached
@@ -540,18 +563,10 @@ kvset_open2(
             if (kb->kb_koff_max == kb->kb_ksmall)
                 continue;
 
-            if (dst + kb->kb_klen_max > ks->ks_klarge + kcachesz)
-                break;
-
             kb->kb_koff_max = memcpy(dst, kb->kb_koff_max, kb->kb_klen_max);
-
             dst += kb->kb_klen_max;
 
-            if (dst + kb->kb_klen_min > ks->ks_klarge + kcachesz)
-                break;
-
             kb->kb_koff_min = memcpy(dst, kb->kb_koff_min, kb->kb_klen_min);
-
             dst += kb->kb_klen_min;
 
             /* There is no further need to access the kblock
@@ -659,8 +674,10 @@ kvset_open2(
          */
         vgroupc = 0;
         vgroupv = malloc(sizeof(*vgroupv) * (v + 1));
-        if (ev(!vgroupv))
+        if (ev(!vgroupv)) {
+            err = merr(ENOMEM);
             goto err_exit;
+        }
 
         for (uint i = 0; i < m; ++i) {
             struct mbset *mbset = ks->ks_vbsetv[i];
@@ -1098,6 +1115,18 @@ kvset_bloom_hash(const struct kvset *ks, const struct kvs_ktuple *kt)
     return ks->ks_rp->kvs_sfxlen ? key_hash64(kt->kt_data, kt->kt_len) : kt->kt_hash;
 }
 
+/* Without the filter, the index tells whether the key is there. */
+static HSE_ALWAYS_INLINE bool
+kblk_bloom_lookup(const struct kvset_kblk *kblk, uint64_t hash)
+{
+    const void *addr = bloom_reader_addr(&kblk->kb_blm_desc, hash);
+
+    if (!addr || ev(mblk_check(&kblk->kb_kblk_desc, addr, 1)))
+        return true;
+
+    return bloom_reader_lookup(&kblk->kb_blm_desc, hash);
+}
+
 static merr_t
 kblk_get_value_ref(
     struct kvset *ks,
@@ -1109,11 +1138,11 @@ kblk_get_value_ref(
 {
     struct kvset_kblk *kblk = ks->ks_kblks + kblk_idx;
 
-    if (!bloom_reader_lookup(&kblk->kb_blm_desc, kvset_bloom_hash(ks, kt)))
+    if (!kblk_bloom_lookup(kblk, kvset_bloom_hash(ks, kt)))
         return 0;
 
     return wbtr_read_vref(
-        kblk->kb_kblk_desc.map_base, &kblk->kb_wbt_desc, kt, seq, result,
+        &kblk->kb_kblk_desc, &kblk->kb_wbt_desc, kt, seq, result,
         ks->ks_use_vgmap ? ks->ks_vgmap : NULL, vref);
 }
 
@@ -1133,7 +1162,7 @@ kvset_ptomb_lookup(
         kvs_ktuple_init_nohash(&pfx, kt->kt_data, ks->ks_pfx_len);
 
         err = wbtr_read_vref(
-            ks->ks_hblk.kh_hblk_desc.map_base, &ks->ks_hblk.kh_ptree_desc, &pfx, view_seq, res,
+            &ks->ks_hblk.kh_hblk_desc, &ks->ks_hblk.kh_ptree_desc, &pfx, view_seq, res,
             ks->ks_use_vgmap ? ks->ks_vgmap : NULL, vref);
         if (ev(err))
             return err;
@@ -1308,6 +1337,8 @@ kvset_lookup_val_direct(
     }
 
     err = mpool_mblock_read(ks->ks_mp, mbid, &iov, 1, off);
+    err = mblk_check_buf(
+        ks->ks_mp, vbd->vbd_mblkdesc, off / PAGE_SIZE, iov.iov_len / PAGE_SIZE, iov.iov_base, err);
     if (err) {
         log_errx("off %lx, len %lx, copylen %u, vbufsz %u", err, off, iov.iov_len, copylen, vbufsz);
     } else {
@@ -1359,6 +1390,8 @@ kvset_lookup_val_direct_decompress(
     }
 
     err = mpool_mblock_read(ks->ks_mp, mbid, &iov, 1, off);
+    err = mblk_check_buf(
+        ks->ks_mp, vbd->vbd_mblkdesc, off / PAGE_SIZE, iov.iov_len / PAGE_SIZE, iov.iov_base, err);
     if (err) {
         log_errx("off %lx, len %lx, copylen %u, omlen %u", err, off, iov.iov_len, copylen, omlen);
     } else {
@@ -1420,8 +1453,16 @@ kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *
         goto done;
 
     /* The copy below would read a large value from media page by page. */
-    if (!direct && copylen >= PAGE_SIZE)
-        vbr_willneed(src, vref->vb.vr_complen ? omlen : copylen);
+    if (!direct) {
+        const uint readlen = vref->vb.vr_complen ? omlen : copylen;
+
+        if (copylen >= PAGE_SIZE)
+            vbr_willneed(src, readlen);
+
+        err = mblk_check(vbd->vbd_mblkdesc, src, readlen);
+        if (ev(err))
+            return err;
+    }
 
     if (vref->vb.vr_complen) {
         uint outlen;
@@ -1444,9 +1485,6 @@ kvset_lookup_val(struct kvset *ks, struct kvs_vtuple_ref *vref, struct kvs_buf *
         if (direct) {
             err = kvset_lookup_val_direct(
                 ks, vbd, vref->vb.vr_index, vref->vb.vr_off, vbuf->b_buf, vbuf->b_buf_sz, copylen);
-            /* Don't try again through the memory map, that ends with a SIGBUS
-             * if the media is bad.
-             */
             if (ev(err))
                 return err;
         } else {
@@ -1488,7 +1526,7 @@ kvset_pfx_lookup(
     merr_t err;
     bool has_ptomb;
     int kbidx, last;
-    const void *kmd;
+    const void *kmd, *kmd_end;
     unsigned char foundkey[HSE_KVS_KEY_LEN_MAX];
     uint foundklen;
 
@@ -1514,11 +1552,19 @@ kvset_pfx_lookup(
 next_kblk:
     kblk = &ks->ks_kblks[kbidx];
 
-    wbti_reset(wbti, kblk->kb_kblk_desc.map_base, &kblk->kb_wbt_desc, kt, 0, 0);
+    err = wbti_reset(wbti, &kblk->kb_kblk_desc, &kblk->kb_wbt_desc, kt, 0, 0);
+    if (ev(err))
+        return err;
+
+    kmd_end = wbtr_kmd_end(&kblk->kb_kblk_desc, &kblk->kb_wbt_desc);
 
 get_more:
     /* Get next key and set kmd to the base addr for the next keys' metadata */
     if (!wbti_next(wbti, &kobj.ko_sfx, &kobj.ko_sfx_len, &kmd)) {
+        err = wbti_error(wbti);
+        if (ev(err))
+            return err;
+
         if (kbidx == last)
             goto done;
 
@@ -1546,6 +1592,10 @@ get_more:
         *res = NOT_FOUND;
         nvals = kmd_count(kmd, &off);
         while (nvals--) {
+            err = wbtr_kmd_check(&kblk->kb_kblk_desc, kmd, kmd_end, off);
+            if (ev(err))
+                return err;
+
             wbt_read_kmd_vref(kmd, ks->ks_use_vgmap ? ks->ks_vgmap : NULL, &off, &vseq, &vref);
             if (seq >= vseq) {
                 /* can't be  a ptomb, b/c they're in their own WBT */
@@ -1614,7 +1664,12 @@ done:
 }
 
 const void *
-kvset_val_addr(struct kvset *ks, const struct kvs_vtuple_ref *vref, uint32_t vbufsz, size_t *len)
+kvset_val_addr(
+    struct kvset *ks,
+    const struct kvs_vtuple_ref *vref,
+    uint32_t vbufsz,
+    size_t *len,
+    const struct kvs_mblk_desc **md)
 {
     const struct vblock_desc *vbd;
     uint copylen, omlen;
@@ -1630,6 +1685,7 @@ kvset_val_addr(struct kvset *ks, const struct kvs_vtuple_ref *vref, uint32_t vbu
 
     omlen = vref->vb.vr_complen ? vref->vb.vr_complen : copylen;
     *len = omlen;
+    *md = vbd->vbd_mblkdesc;
 
     return vbr_value(vbd, vref->vb.vr_off, omlen);
 }
@@ -1652,6 +1708,7 @@ kvset_walk_start(
         return false;
 
     walk->kw_kblk = i;
+    walk->kw_md = &kblk->kb_kblk_desc;
     walk->kw_node = kblk->kb_wbt_desc.wbd_root;
     walk->kw_bloom = true;
     walk->kw_hash = kvset_bloom_hash(ks, kt);
@@ -1665,17 +1722,17 @@ kvset_walk_step(struct kvset *ks, const struct kvs_ktuple *kt, struct kvset_walk
 {
     const struct kvset_kblk *kblk = ks->ks_kblks + walk->kw_kblk;
     const struct wbt_desc *wbd = &kblk->kb_wbt_desc;
-    const void *base = kblk->kb_kblk_desc.map_base;
+    const void *base = walk->kw_md->map_base;
 
     if (walk->kw_bloom) {
-        if (!bloom_reader_lookup(&kblk->kb_blm_desc, walk->kw_hash))
+        if (!kblk_bloom_lookup(kblk, walk->kw_hash))
             return KVSET_WALK_MISS;
 
         walk->kw_bloom = false;
     } else {
         size_t kmd_off;
 
-        if (!wbtr_step(base, wbd, kt, &walk->kw_node, &kmd_off))
+        if (!wbtr_step(walk->kw_md, wbd, kt, &walk->kw_node, &kmd_off))
             return KVSET_WALK_MISS;
 
         if (kmd_off) {
@@ -1769,6 +1826,9 @@ kvset_get_tree(struct kvset *ks)
 uint8_t *
 kvset_get_hlog(struct kvset *ks)
 {
+    if (ev(mblk_check(&ks->ks_hblk.kh_hblk_desc, ks->ks_hlog, HLOG_SIZE)))
+        return NULL;
+
     return ks->ks_hlog;
 }
 
@@ -2007,7 +2067,7 @@ struct kblk_reader {
         uint kr_ops;
     } iores;
 
-    uint64_t kr_mbid;
+    const struct kvs_mblk_desc *kr_md;
     uint16_t kr_blk_cnt;
     uint16_t kr_nodex;
     uint16_t kr_nodec;
@@ -2023,11 +2083,19 @@ struct kblk_reader {
 #define VR_BUFC_WORKQ 2
 #define VR_BUFC_MBIO  5
 
+/* Maximum size of a buffer */
+#define VR_BUF_PAGES (VLB_ALLOCSZ_MAX / 2 / PAGE_SIZE)
+
+/* Not everything in a buffer is needed.  Hence the pages are checked just before a value is
+ * used, and an error of the read only matters if it is due to one of these pages.
+ */
 struct vr_buf {
     void *data;
     uint idx; /* current vblock index tracked by buffer */
     uint off;
     uint len;
+    merr_t err;                    /* of the read */
+    uint64_t ok[VR_BUF_PAGES / 64]; /* pages that were checked */
     struct mpool_mbio_tag tag;
 };
 
@@ -2209,7 +2277,9 @@ kvset_iter_kblock_read(struct work_struct *rock)
     kblk_off = (kr->kr_node_start_pg + kr->kr_nodex) * PAGE_SIZE;
 
     rlen = iov.iov_len;
-    err = mpool_mblock_read(kr->ds, kr->kr_mbid, &iov, 1, kblk_off);
+    err = mpool_mblock_read(kr->ds, kr->kr_md->mbid, &iov, 1, kblk_off);
+    err = mblk_check_buf(
+        kr->ds, kr->kr_md, kblk_off / PAGE_SIZE, iov.iov_len / PAGE_SIZE, iov.iov_base, err);
     if (ev(err))
         goto done;
 
@@ -2272,7 +2342,9 @@ kvset_iter_kblock_read(struct work_struct *rock)
     }
 
     rlen += iov.iov_len;
-    err = mpool_mblock_read(kr->ds, kr->kr_mbid, &iov, 1, kblk_off);
+    err = mpool_mblock_read(kr->ds, kr->kr_md->mbid, &iov, 1, kblk_off);
+    err = mblk_check_buf(
+        kr->ds, kr->kr_md, kblk_off / PAGE_SIZE, iov.iov_len / PAGE_SIZE, iov.iov_base, err);
     if (ev(err))
         goto done;
 
@@ -2327,12 +2399,12 @@ kblk_start_read(struct kvset_iterator *iter, struct kblk_reader *kr, enum read_t
             kblk = &iter->ks->ks_kblks[kr->kr_next_blk_idx];
 
             wbt = &kblk->kb_wbt_desc;
-            kr->kr_mbid = kblk->kb_kblk_desc.mbid;
+            kr->kr_md = &kblk->kb_kblk_desc;
             break;
         }
         case READ_PT:
             wbt = &iter->ks->ks_hblk.kh_ptree_desc;
-            kr->kr_mbid = iter->ks->ks_hblk.kh_hblk_desc.mbid;
+            kr->kr_md = &iter->ks->ks_hblk.kh_hblk_desc;
             break;
         }
 
@@ -2376,8 +2448,6 @@ vr_read_work(struct work_struct *rock)
     /* adjust offset for start of vblock data region */
     vblk_offset = vr->vr_io_offset + vr->vr_mblk_dstart;
     err = mpool_mblock_read(vr->ds, vr->vr_mbid, &iov, 1, vblk_offset);
-    if (ev(err))
-        goto done;
 
         /* [HSE_REVISIT] vr->pc belongs to cn, this thread may be running after cn_close() and
      * accessing vr->pc would cause a segfault. Uncomment after fixing this.
@@ -2391,7 +2461,6 @@ vr_read_work(struct work_struct *rock)
     vr->vr_buf[empty].off = vr->vr_io_offset;
     vr->vr_buf[empty].len = vr->vr_io_len;
 
-done:
     mbio_signal(&vr->mbio, err);
 }
 
@@ -2486,8 +2555,11 @@ vr_wait_read(
     } else {
         err = mbio_wait(&vr->mbio, wait);
     }
-    if (ev(err))
+    if (ev(err) && merr_errno(err) != EIO)
         return err;
+
+    buf->err = err;
+    memset(buf->ok, 0, sizeof(buf->ok));
 
     vr->vr_active = next;
 
@@ -2501,6 +2573,34 @@ static HSE_ALWAYS_INLINE bool
 vr_have_data(struct vr_buf *buf, uint idx, uint off, uint len)
 {
     return (buf->idx == idx && buf->off <= off && off + len <= buf->off + buf->len);
+}
+
+/* Check the pages that have the given value, unless an earlier value was on the same page.
+ */
+static HSE_ALWAYS_INLINE merr_t
+vr_check(struct mpool *mp, const struct vblock_desc *vbd, struct vr_buf *buf, uint off, uint len)
+{
+    const uint last = (off - buf->off + len - 1) / PAGE_SIZE;
+
+    if (HSE_UNLIKELY(!len))
+        return 0;
+
+    for (uint pg = (off - buf->off) / PAGE_SIZE; pg <= last; pg++) {
+        merr_t err;
+
+        if (buf->ok[pg / 64] & (1ul << (pg % 64)))
+            continue;
+
+        err = mblk_check_buf(
+            mp, vbd->vbd_mblkdesc, (vbd->vbd_off + buf->off) / PAGE_SIZE + pg, 1,
+            buf->data + pg * PAGE_SIZE, buf->err);
+        if (ev(err))
+            return err;
+
+        buf->ok[pg / 64] |= 1ul << (pg % 64);
+    }
+
+    return 0;
 }
 
 static void
@@ -2705,6 +2805,10 @@ kvset_cursor_next(struct element_source *es, void **element)
     struct cn_kv_item *kv = &kvi->kvi_kv;
 
     *element = 0;
+
+    /* It may be due to kvset_iter_next_vref(), whose caller doesn't notice it. */
+    if (ev(kvi->kvi_err))
+        return false;
 
     kvi->kvi_err = kvset_iter_next_key(kvi, &kv->kobj, &kv->vctx);
     if (ev(kvi->kvi_err) || kvi->kvi_eof)
@@ -2954,6 +3058,7 @@ kvset_iter_seek(struct kv_iterator *handle, const void *key, int32_t len, bool *
     struct wbti *wbti, *pti;
 
     kvs_ktuple_init_nohash(&kt, key, len);
+    handle->kvi_err = 0;
 
     /* If key lies beyond the kvset range in the direction of the cursor,
      * mark iterator as eof. Do this only for cursor seeks, not cursor
@@ -3008,11 +3113,14 @@ kvset_iter_seek(struct kv_iterator *handle, const void *key, int32_t len, bool *
             wbti_destroy(wbti);
             return err;
         }
-        wbti_reset(
-            pti, ks->ks_hblk.kh_hblk_desc.map_base, &ks->ks_hblk.kh_ptree_desc, &kt_pfx,
-            iter->reverse, 0);
+        err = wbti_reset(
+            pti, &ks->ks_hblk.kh_hblk_desc, &ks->ks_hblk.kh_ptree_desc, &kt_pfx, iter->reverse, 0);
         iter->pti = pti;
         pti = NULL;
+        if (ev(err)) {
+            wbti_destroy(wbti);
+            return err;
+        }
 
         iter->pti_meta.eof = false;
     }
@@ -3065,9 +3173,13 @@ kvset_iter_seek(struct kv_iterator *handle, const void *key, int32_t len, bool *
             }
             return err;
         }
-        wbti_reset(wbti, kblk->kb_kblk_desc.map_base, &kblk->kb_wbt_desc, &kt, iter->reverse, 0);
+        err = wbti_reset(wbti, &kblk->kb_kblk_desc, &kblk->kb_wbt_desc, &kt, iter->reverse, 0);
         iter->wbti = wbti;
         wbti = NULL;
+        if (ev(err)) {
+            wbti_destroy(pti);
+            return err;
+        }
     }
 
     iter->last = SRC_NONE;
@@ -3101,6 +3213,8 @@ fetch_wbti(struct kvset_iterator *iter, struct key_obj *kobj, struct kvset_iter_
     wbti_kobj_get(iter, kobj);
 
     vc->kmd = iter->wbti_meta.kmd;
+    vc->kmd_end = iter->wbti ? iter->wbti->kmd_end : NULL;
+    vc->md = iter->wbti ? iter->wbti->md : NULL;
     vc->is_ptomb = false;
     iter->last = SRC_WBT;
 }
@@ -3125,6 +3239,8 @@ fetch_pti(struct kvset_iterator *iter, struct key_obj *kobj, struct kvset_iter_v
     pti_kobj_get(iter, kobj);
 
     vc->kmd = iter->pti_meta.kmd;
+    vc->kmd_end = iter->pti ? iter->pti->kmd_end : NULL;
+    vc->md = iter->pti ? iter->pti->md : NULL;
     vc->is_ptomb = true;
     iter->last = SRC_PT;
 }
@@ -3161,7 +3277,7 @@ next_kblock:
          */
         preload_wbt_nodes = ks->ks_rp->cn_cursor_kra;
         err = wbti_create(
-            &iter->wbti, kb->kb_kblk_desc.map_base, &kb->kb_wbt_desc, 0, iter->reverse,
+            &iter->wbti, &kb->kb_kblk_desc, &kb->kb_wbt_desc, 0, iter->reverse,
             preload_wbt_nodes);
         if (ev(err))
             return err;
@@ -3169,6 +3285,10 @@ next_kblock:
     }
 
     if (!wbti_next(iter->wbti, kdata, klen, &iter->wbti_meta.kmd)) {
+        err = wbti_error(iter->wbti);
+        if (ev(err))
+            return err;
+
         wbti_destroy(iter->wbti);
         iter->wbti = 0;
         iter->curr_kblk += inc;
@@ -3294,8 +3414,8 @@ kvset_iter_next_pt_key_mmap(struct kvset_iterator *iter, const void **kdata, uin
 
         preload_wbt_nodes = ks->ks_rp->cn_cursor_kra;
         err = wbti_create(
-            &iter->pti, ks->ks_hblk.kh_hblk_desc.map_base, &ks->ks_hblk.kh_ptree_desc, 0,
-            iter->reverse, preload_wbt_nodes);
+            &iter->pti, &ks->ks_hblk.kh_hblk_desc, &ks->ks_hblk.kh_ptree_desc, 0, iter->reverse,
+            preload_wbt_nodes);
         if (ev(err))
             return err;
         assert(iter->pti);
@@ -3306,7 +3426,7 @@ kvset_iter_next_pt_key_mmap(struct kvset_iterator *iter, const void **kdata, uin
 
     iter->pti_meta.eof = !more;
 
-    return 0;
+    return more ? 0 : wbti_error(iter->pti);
 }
 
 static merr_t
@@ -3417,6 +3537,16 @@ kvset_iter_next_vref(
     assert(vc->next <= vc->nvals);
     if (vc->next >= vc->nvals)
         return false;
+
+    if (vc->md) {
+        merr_t err;
+
+        err = wbtr_kmd_check(vc->md, vc->kmd, vc->kmd_end, vc->off);
+        if (ev(err)) {
+            handle->kvi_err = err;
+            return false;
+        }
+    }
 
     kmd_type_seq(vc->kmd, &vc->off, vtype, seq);
     switch (*vtype) {
@@ -3582,11 +3712,16 @@ skip_read_ahead:
     /* Set ptr to value requested by caller  */
     *vdata = active->data + vboff - active->off;
 
-    return 0;
+    return vr_check(iter->ks->ks_mp, vbd, active, vboff, vlen);
 }
 
-static void *
-kvset_iter_get_valptr_mmap(struct kvset_iterator *iter, uint vbidx, uint vboff, uint vlen)
+static merr_t
+kvset_iter_get_valptr_mmap(
+    struct kvset_iterator *iter,
+    uint vbidx,
+    uint vboff,
+    uint vlen,
+    const void **vdata)
 {
     struct kvset *ks = iter->ks;
     struct vblock_desc *vbd;
@@ -3600,7 +3735,9 @@ kvset_iter_get_valptr_mmap(struct kvset_iterator *iter, uint vbidx, uint vboff, 
             iter->vra_wq);
     }
 
-    return vbr_value(vbd, vboff, vlen);
+    *vdata = vbr_value(vbd, vboff, vlen);
+
+    return mblk_check(vbd->vbd_mblkdesc, *vdata, vlen);
 }
 
 static merr_t
@@ -3616,9 +3753,7 @@ kvset_iter_get_valptr(
     if (iter->workq)
         return kvset_iter_get_valptr_read(iter, vbidx, vboff, vlen, vdata);
 
-    *vdata = kvset_iter_get_valptr_mmap(iter, vbidx, vboff, vlen);
-
-    return 0;
+    return kvset_iter_get_valptr_mmap(iter, vbidx, vboff, vlen, vdata);
 }
 
 merr_t
@@ -3681,6 +3816,18 @@ kvset_iter_next_val_direct(
     assert(vbd);
 
     return kvset_lookup_val_direct(iter->ks, vbd, vbidx, vboff, vdata, bufsz, vlen);
+}
+
+merr_t
+kvset_iter_val_is_lost(struct kv_iterator *handle, uint vbidx, uint vboff, uint len, bool *lost)
+{
+    struct kvset_iterator *iter = handle_to_kvset_iter(handle);
+    struct vblock_desc *vbd;
+
+    vbd = lvx2vbd(iter->ks, vbidx);
+    assert(vbd);
+
+    return mblk_is_lost(vbd->vbd_mblkdesc, vbd->vbd_off + vboff, len, lost);
 }
 
 void

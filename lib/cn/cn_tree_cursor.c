@@ -737,6 +737,11 @@ cn_tree_cursor_read(struct cn_cursor *cur, struct kvs_cursor_element *elem, bool
                 kv_iter, &item->vctx, &seq, &vtype, &vbidx, &vboff, &vdata, &vlen, &complen);
         } while (found && seq > cur->cncur_seqno);
 
+        if (ev(kv_iter->kvi_err)) {
+            cur->cncur_merr = kv_iter->kvi_err;
+            return cur->cncur_merr;
+        }
+
         if (!found)
             continue; /* Key doesn't have a value in the cursor's view. */
 

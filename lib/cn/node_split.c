@@ -45,6 +45,7 @@ struct forward_wbt_leaf_iterator {
         uint32_t kblk_idx;
         uint32_t leaf_idx;
     } offset;
+    merr_t err;
 };
 
 static bool
@@ -290,8 +291,6 @@ forward_wbt_leaf_iterator_next(struct element_source *source, void **data)
     *data = kblk->kb_kblk_desc.map_base + desc->wbd_first_page * PAGE_SIZE +
         iter->offset.leaf_idx * WBT_NODE_SIZE;
 
-    assert(((struct wbt_node_hdr_omf *)(*data))->wbn_magic == WBT_LFE_NODE_MAGIC);
-
     /* Move to next kblock if we have exhausted all the WBT leaf nodes in the
      * current kblock.
      */
@@ -301,6 +300,12 @@ forward_wbt_leaf_iterator_next(struct element_source *source, void **data)
     } else {
         iter->offset.leaf_idx++;
     }
+
+    iter->err = mblk_check(&kblk->kb_kblk_desc, *data, WBT_NODE_SIZE);
+    if (ev(iter->err))
+        return false;
+
+    assert(((struct wbt_node_hdr_omf *)(*data))->wbn_magic == WBT_LFE_NODE_MAGIC);
 
     return true;
 }
@@ -315,6 +320,7 @@ forward_wbt_leaf_iterator_init(
     INVARIANT(iter);
 
     iter->ks = ks;
+    iter->err = 0;
     iter->offset.kblk_idx = kblk_idx;
     iter->offset.leaf_idx = 0;
     iter->es = es_make(forward_wbt_leaf_iterator_next, NULL, NULL);
@@ -428,6 +434,14 @@ find_split_key(
 
     while (seen_kvlen <= limit && bin_heap_pop(bh, (void **)&wnode))
         seen_kvlen += omf_wbn_kvlen(wnode);
+
+    /* An iterator that fails ends early. */
+    for (uint64_t i = 0; i < num_kvsets; i++) {
+        err = iters[i].err;
+        if (ev(err))
+            goto out;
+    }
+
     assert(wnode);
 
     log_debug(

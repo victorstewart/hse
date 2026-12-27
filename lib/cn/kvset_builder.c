@@ -258,6 +258,32 @@ kvset_builder_add_val(
     return 0;
 }
 
+merr_t
+kvset_builder_add_lost_val(
+    struct kvset_builder *self,
+    const struct key_obj *kobj,
+    uint vlen,
+    uint64_t seq,
+    uint complen)
+{
+    const uint omlen = complen ? complen : vlen; /* on media length */
+    uint vbidx = 0, vboff = 0;
+    uint64_t vbid = 0;
+    merr_t err;
+
+    if (ev(reserve_kmd(&self->kblk_kmd)))
+        return merr(ENOMEM);
+
+    err = vbb_add_lost(self->vbb, kobj, omlen, &vbid, &vbidx, &vboff);
+    if (ev(err))
+        return err;
+
+    assert(seq <= self->seqno_prev);
+    self->seqno_prev = seq;
+
+    return kvset_builder_add_vref(self, seq, vbidx, vboff, vlen, complen);
+}
+
 /**
  * kvset_builder_add_vref() - add a VTYPE_UCVAL or VTYPE_CVAL entry its a kvset
  *

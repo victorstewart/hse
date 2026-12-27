@@ -357,6 +357,39 @@ mpool_mblock_alloc(
     struct mblock_props *props);
 
 /**
+ * mpool_mblock_seal() - finish an mblock, after all of its data is written
+ *
+ * mpool_mblock_commit() does this as well if necessary.  But it writes the checksums,
+ * and then has to sync them.  To seal several mblocks before the first of them is
+ * committed lets them share the sync.
+ *
+ * @mp:   mpool
+ * @mbid: mblock object ID
+ *
+ * Return: %0 on success, <%0 on error
+ */
+/* MTF_MOCK */
+merr_t
+mpool_mblock_seal(struct mpool *mp, uint64_t mbid);
+
+/**
+ * mpool_mblock_spoil() - give pages that are already written a wrong checksum
+ *
+ * This is for data that takes the place of data which nobody could read.  A reader gets an error
+ * for these pages from now on, like for damaged ones, see MPOOL_DAMAGE_LOST.
+ *
+ * @mp:   mpool
+ * @mbid: mblock object ID, not sealed or committed yet
+ * @pg:   first page
+ * @cnt:  number of pages
+ *
+ * Return: ENOTSUP if the mpool does not store checksums
+ */
+/* MTF_MOCK */
+merr_t
+mpool_mblock_spoil(struct mpool *mp, uint64_t mbid, uint32_t pg, uint32_t cnt);
+
+/**
  * mpool_mblock_commit() - commit an mblock
  *
  * @mp:   mpool
@@ -477,7 +510,8 @@ mpool_mbio_write(
 /**
  * mpool_mbio_read() - start to read data from an mblock
  *
- * See mpool_mbio_write() and mpool_mblock_read().
+ * See mpool_mbio_write() and mpool_mblock_read().  Other requests may still succeed
+ * after a read has failed.
  */
 /* MTF_MOCK */
 merr_t

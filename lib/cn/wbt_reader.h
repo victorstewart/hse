@@ -9,10 +9,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <hse/ikvdb/omf_kmd.h>
 #include <hse/ikvdb/tuple.h>
 #include <hse/util/key_util.h>
 
-struct kvs_mblk_desc;
+#include "kvs_mblk_desc.h"
+
 struct mpool;
 struct wbt_hdr_omf;
 struct vgmap;
@@ -51,9 +53,11 @@ struct wbt_desc {
 
 struct wbti {
     struct wbt_desc *wbd; /* MUST BE FIRST */
-    const void *base;
+    const struct kvs_mblk_desc *md;
     const struct wbt_node_hdr_omf *node;
     const void *kmd;
+    const void *kmd_end;
+    merr_t err;
     uint32_t node_idx;
     uint32_t lfe_idx;
 
@@ -61,8 +65,36 @@ struct wbti {
 };
 
 /**
+ * wbtr_kmd_end() - get the end of the metadata of the keys
+ */
+const void *
+wbtr_kmd_end(const struct kvs_mblk_desc *md, const struct wbt_desc *wbd);
+
+/**
+ * wbtr_kmd_check() - check the metadata of a key before reading it, see mblk_check()
+ * @md:      descriptor of the block
+ * @kmd:     metadata of the key
+ * @kmd_end: end of the metadata of all keys
+ * @off:     where the next value reference starts, or 0 to check the number of
+ *           values and the first one
+ */
+static HSE_ALWAYS_INLINE merr_t
+wbtr_kmd_check(
+    const struct kvs_mblk_desc *md,
+    const void *kmd,
+    const void *kmd_end,
+    size_t off)
+{
+    const size_t len = (off ? 0 : KMD_MAX_ENCODED_COUNT_LEN) + KMD_MAX_ENCODED_ENTRY_LEN;
+
+    kmd += off;
+
+    return mblk_check(md, kmd, kmd + len <= kmd_end ? len : kmd_end - kmd);
+}
+
+/**
  * wbtr_read_vref() - Read the metadata data for the value associated with key
- * @base: base address of the block
+ * @md: descriptor of the block
  * @wbd: wbtree descriptor
  * @kt: key to search for
  * @lookup_res: (output) one of NOT_FOUND, FOUND_VAL,
@@ -72,7 +104,7 @@ struct wbti {
 /* MTF_MOCK */
 merr_t
 wbtr_read_vref(
-    const void *base,
+    const struct kvs_mblk_desc *md,
     const struct wbt_desc *wbd,
     const struct kvs_ktuple *kt,
     uint64_t seq,
@@ -82,22 +114,22 @@ wbtr_read_vref(
 
 /**
  * wbtr_step() - Take one step of a lookup, reading only one node
- * @base:     base address of the block
+ * @md:       descriptor of the block
  * @wbd:      wbtree descriptor
  * @kt:       key to search for
  * @node_num: (in/out) node to read, start with @wbd->wbd_root.  Set to the
  *            next node if this one was an internal node.
  * @kmd_off:  (output) if the node was a leaf that has the key, the offset
- *            from @base of the key's metadata, else zero
+ *            in the block of the key's metadata, else zero
  *
  * wbtr_read_vref() does the whole lookup at once.  Read-ahead needs to know
  * what a lookup reads next before the lookup reads it.
  *
- * Return: false if the key is not in the tree.
+ * Return: false if the key is not in the tree, or the node is damaged.
  */
 bool
 wbtr_step(
-    const void *base,
+    const struct kvs_mblk_desc *md,
     const struct wbt_desc *wbd,
     const struct kvs_ktuple *kt,
     uint32_t *node_num,
@@ -109,16 +141,18 @@ wbti_alloc(struct wbti **wbti_out);
 /**
  * wbti_reset() - Reset the fields of a wbtree iterator.
  * @wbti: wbt iterator
- * @base: base address of the block
+ * @md:   descriptor of the block
  * @wbd:  wbtree descriptor
  * @seek: if set, first key in iterator
  * @reverse: whether to iterate backwards
  * @cache: whether to cache wbt node values
+ *
+ * Return: EBADMSG if the block is damaged, then the iterator has no keys
  */
-void
+merr_t
 wbti_reset(
     struct wbti *self,
-    const void *base,
+    const struct kvs_mblk_desc *md,
     struct wbt_desc *desc,
     struct kvs_ktuple *seek,
     bool reverse,
@@ -127,7 +161,7 @@ wbti_reset(
 /**
  * wbti_create() - Create a wbtree iterator
  * @wbti: (output) newly constructed iterator
- * @base: base address of the block
+ * @md:   descriptor of the block
  * @wbd:  wbtree descriptor
  * @seek: if set, first key in iterator
  * @reverse: whether to iterate backwards
@@ -137,7 +171,7 @@ wbti_reset(
 merr_t
 wbti_create(
     struct wbti **wbti,
-    const void *base,
+    const struct kvs_mblk_desc *md,
     struct wbt_desc *wbd,
     struct kvs_ktuple *seek,
     bool reverse,
@@ -170,10 +204,19 @@ wbti_prefix(struct wbti *self, const void **pfx, uint *pfx_len);
  * @kmd:   (output) key metadata
  *
  * Returns: false if EOF (outputs not valid), true otherwise (outputs valid).
+ *          Ask wbti_error() whether there are more keys that could not be read.
  */
 /* MTF_MOCK */
 bool
 wbti_next(struct wbti *wbti, const void **kdata, uint *klen, const void **kmd);
+
+/**
+ * wbti_error() - find out why wbti_next() returned false
+ *
+ * Return: EBADMSG if the block is damaged, 0 if there are no more keys
+ */
+merr_t
+wbti_error(const struct wbti *wbti);
 
 /* MTF_MOCK */
 void

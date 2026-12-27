@@ -114,7 +114,7 @@ kblock_copy_range(
     struct wbti *wbti = NULL;
     struct kblock_builder *kbb;
     struct key_obj cur = { 0 };
-    const void *kmd;
+    const void *kmd, *kmd_end;
     merr_t err;
     uint64_t tot_keys = 0;
 
@@ -130,12 +130,13 @@ kblock_copy_range(
         key_obj_copy(kbuf, sizeof(kbuf), &klen, start);
         kvs_ktuple_init_nohash(&seek, kbuf, klen);
 
-        err = wbti_create(&wbti, kbd->kd_mbd->map_base, kbd->kd_wbd, &seek, false, false);
+        err = wbti_create(&wbti, kbd->kd_mbd, kbd->kd_wbd, &seek, false, false);
     } else {
-        err = wbti_create(&wbti, kbd->kd_mbd->map_base, kbd->kd_wbd, NULL, false, false);
+        err = wbti_create(&wbti, kbd->kd_mbd, kbd->kd_wbd, NULL, false, false);
     }
 
     *vused = 0;
+    kmd_end = wbtr_kmd_end(kbd->kd_mbd, kbd->kd_wbd);
 
     while (!err && wbti_next(wbti, &cur.ko_sfx, &cur.ko_sfx_len, &kmd)) {
         struct key_stats stats = { 0 };
@@ -157,6 +158,10 @@ kblock_copy_range(
         while (nvals--) {
             struct kvs_vtuple_ref vref = { 0 };
             uint64_t vseq, omlen;
+
+            err = wbtr_kmd_check(kbd->kd_mbd, kmd, kmd_end, off);
+            if (ev(err))
+                goto out;
 
             /* Pass NULL for vgmap as vbidx is not used here */
             wbt_read_kmd_vref(kmd, NULL, &off, &vseq, &vref);
@@ -191,12 +196,16 @@ kblock_copy_range(
             ++tot_keys;
     }
 
+    if (!err)
+        err = wbti_error(wbti);
+
     if (!err && tot_keys > 0) {
         err = kbb_finish(kbb, kblks_out);
         if (!err)
             hlog_union(hlog, kbb_get_composite_hlog(kbb));
     }
 
+out:
     wbti_destroy(wbti);
     kbb_destroy(kbb);
 
@@ -291,6 +300,16 @@ get_kblk_split_index(struct kvset *ks, const struct key_obj *split_kobj, bool *o
     return k;
 }
 
+/* The composite is only used for an estimate of the number of unique keys, thus it doesn't
+ * matter much if some part of it is damaged.
+ */
+static void
+kblk_hlog_union(struct hlog *hlog, const struct kvset_kblk *kblk)
+{
+    if (!ev(mblk_check(&kblk->kb_kblk_desc, kblk->kb_hlog, HLOG_SIZE)))
+        hlog_union(hlog, kblk->kb_hlog);
+}
+
 static merr_t
 kblocks_split(
     struct kvset *ks,
@@ -319,7 +338,7 @@ kblocks_split(
         if (err)
             return err;
 
-        hlog_union(hlog_left, kblk->kb_hlog);
+        kblk_hlog_union(hlog_left, kblk);
         blks_left->bl_vused += kblk->kb_metrics.tot_vused_bytes;
     }
 
@@ -385,7 +404,7 @@ kblocks_split(
 
         err = blk_list_append(&blks_right->kblks, kblk->kb_kblk_desc.mbid);
         if (!err) {
-            hlog_union(hlog_right, ks->ks_kblks[i].kb_hlog);
+            kblk_hlog_union(hlog_right, kblk);
             blks_right->bl_vused += ks->ks_kblks[i].kb_metrics.tot_vused_bytes;
         }
     }
@@ -394,10 +413,10 @@ kblocks_split(
 }
 
 /**
- * Return a split vblock index for the specified range of vblocks [start, end] by comparing
+ * Get a split vblock index for the specified range of vblocks [start, end] by comparing
  * the min/max keys stored in a vblock footer against the split key.
  *
- * Return values:
+ * Output values:
  *     v >= start and overlap = false: left: [start, v - 1], right [v, end]
  *     v >= start and overlap = true : left: [start, v], right [clone(v), end]
  *
@@ -405,17 +424,18 @@ kblocks_split(
  *     v = start and overlap = false:   All vblocks go to the right
  *     v = end + 1 and overlap = false: All vblocks go to the left
  */
-static uint16_t
+static merr_t
 get_vblk_split_index(
     struct kvset * const ks,
     const uint16_t start, /* inclusive */
     const uint16_t end,   /* inclusive */
     const struct key_obj * const split_key,
+    uint16_t * const split_idx,
     bool * const overlap)
 {
     uint16_t v;
 
-    INVARIANT(ks && split_key && overlap);
+    INVARIANT(ks && split_key && split_idx && overlap);
 
     *overlap = false;
     assert(start <= end && end < kvset_get_num_vblocks(ks));
@@ -423,6 +443,14 @@ get_vblk_split_index(
     for (v = start; v <= end; v++) {
         struct key_obj min_key = { 0 };
         const struct vblock_desc *vbd = kvset_get_nth_vblock_desc(ks, v);
+        merr_t err;
+
+        /* Both keys are in the footer. */
+        err = mblk_check(
+            vbd->vbd_mblkdesc, vbd->vbd_mblkdesc->map_base + vbd->vbd_off + vbd->vbd_wlen,
+            VBLOCK_FOOTER_LEN);
+        if (ev(err))
+            return err;
 
         key2kobj(&min_key, vbd->vbd_mblkdesc->map_base + vbd->vbd_min_koff, vbd->vbd_min_klen);
 
@@ -438,11 +466,13 @@ get_vblk_split_index(
 
         if (key_obj_cmp(split_key, &max_key) < 0) {
             *overlap = true;
-            return v - 1;
+            v--;
         }
     }
 
-    return v;
+    *split_idx = v;
+
+    return 0;
 }
 
 /**
@@ -493,7 +523,9 @@ vblocks_split(
             src_split = move_right ? src_start : src_end + 1;
             assert(!overlap);
         } else {
-            src_split = get_vblk_split_index(ks, src_start, src_end, split_key, &overlap);
+            err = get_vblk_split_index(ks, src_start, src_end, split_key, &src_split, &overlap);
+            if (ev(err))
+                return err;
         }
         assert(src_split >= src_start && src_split <= src_end + 1);
 
@@ -619,7 +651,10 @@ hblock_split(
     key2kobj(&min_pfx, ks->ks_hblk.kh_pfx_min, ks->ks_hblk.kh_pfx_min_len);
     key2kobj(&max_pfx, ks->ks_hblk.kh_pfx_max, ks->ks_hblk.kh_pfx_max_len);
 
-    hbr_read_ptree(&ks->ks_hblk.kh_hblk_desc, &ks->ks_hblk.kh_ptree_desc, &ptree, &ptree_pgc);
+    err = hbr_read_ptree(&ks->ks_hblk.kh_hblk_desc, &ks->ks_hblk.kh_ptree_desc, &ptree, &ptree_pgc);
+    if (ev(err))
+        return err;
+
     if (ptree_pgc == 0)
         ptree = NULL;
 

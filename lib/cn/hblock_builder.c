@@ -15,6 +15,7 @@
 #include <hse/ikvdb/cn.h>
 #include <hse/ikvdb/kvset_builder.h>
 #include <hse/ikvdb/mclass_policy.h>
+#include <hse/mpool/mblock_csum.h>
 #include <hse/util/alloc.h>
 #include <hse/util/event_counter.h>
 #include <hse/util/hlog.h>
@@ -177,7 +178,7 @@ hbb_create(struct hblock_builder **bld_out, const struct cn * const cn, struct p
     if (err)
         goto out;
 
-    bld->max_size = props.mc_mblocksz;
+    bld->max_size = mblock_csum_data_max(props.mc_mblocksz);
 
     err = wbb_create(&bld->ptree, bld->max_size / PAGE_SIZE, &bld->ptree_pgc);
     if (err)
@@ -380,9 +381,9 @@ hbb_set_agegroup(struct hblock_builder * const bld, const enum hse_mclass_policy
     /* [HSE_REVISIT]: WBT has already been created, changing this is not going
      * to do anything.
      */
-    assert(bld->max_size == props.mc_mblocksz);
+    assert(bld->max_size == mblock_csum_data_max(props.mc_mblocksz));
 
-    bld->max_size = props.mc_mblocksz;
+    bld->max_size = mblock_csum_data_max(props.mc_mblocksz);
 
     return err;
 }

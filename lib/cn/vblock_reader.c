@@ -26,10 +26,15 @@ vbr_desc_read(const struct kvs_mblk_desc *mblk, struct vblock_desc *vblk_desc)
 {
     uint32_t alen, wlen;
     struct vblock_footer_omf *footer;
+    merr_t err;
 
     alen = mblk->alen_pages * PAGE_SIZE;
     wlen = mblk->wlen_pages * PAGE_SIZE;
     footer = mblk->map_base + wlen - VBLOCK_FOOTER_LEN;
+
+    err = mblk_check(mblk, footer, VBLOCK_FOOTER_LEN);
+    if (ev(err))
+        return err;
 
     if (ev(omf_vbf_magic(footer) != VBLOCK_FOOTER_MAGIC))
         return merr(EPROTO);

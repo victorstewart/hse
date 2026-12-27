@@ -1601,6 +1601,21 @@ static const struct param_spec pspecs[] = {
 #endif
         },
     },
+    {
+        .ps_name = "storage.checksums.enabled",
+        .ps_description = "Store checksums of new data, to detect damage when it is read",
+        .ps_flags = PARAM_EXPERIMENTAL,
+        .ps_type = PARAM_TYPE_BOOL,
+        .ps_offset = offsetof(struct kvdb_rparams, csum_enable),
+        .ps_size = PARAM_SZ(struct kvdb_rparams, csum_enable),
+        .ps_convert = param_default_converter,
+        .ps_validate = param_default_validator,
+        .ps_stringify = param_default_stringify,
+        .ps_jsonify = param_default_jsonify,
+        .ps_default_value = {
+            .as_uscalar = true,
+        },
+    },
 };
 
 const struct param_spec *

@@ -512,9 +512,11 @@ omf_mblock_oid_pack(struct mblock_oid_info *mbinfo, char *outbuf)
     mbomf = (struct mblock_oid_omf *)outbuf;
 
     omf_set_mblk_id(mbomf, mbinfo->mb_oid);
-    omf_set_mblk_rsvd1(mbomf, 0);
-    omf_set_mblk_rsvd2(mbomf, 0);
     omf_set_mblk_wlen(mbomf, mbinfo->mb_wlen);
+    omf_set_mblk_csum_pg(mbomf, mbinfo->mb_csum.pg);
+    omf_set_mblk_csum_type(mbomf, mbinfo->mb_csum.type);
+    omf_set_mblk_rsvd(mbomf, 0);
+    omf_set_mblk_csum_seed(mbomf, mbinfo->mb_csum.seed);
 
     crc32 = omf_mblock_oid_crc_get(mbomf);
     crc = crc_valid_bit_set(crc32);
@@ -529,9 +531,11 @@ omf_mblock_oid_pack_zero(char *outbuf)
     mbomf = (struct mblock_oid_omf *)outbuf;
 
     omf_set_mblk_id(mbomf, 0);
-    omf_set_mblk_rsvd1(mbomf, 0);
-    omf_set_mblk_rsvd2(mbomf, 0);
     omf_set_mblk_wlen(mbomf, 0);
+    omf_set_mblk_csum_pg(mbomf, 0);
+    omf_set_mblk_csum_type(mbomf, 0);
+    omf_set_mblk_rsvd(mbomf, 0);
+    omf_set_mblk_csum_seed(mbomf, 0);
     omf_set_mblk_crc(mbomf, 0);
 }
 
@@ -544,6 +548,7 @@ omf_mblock_oid_unpack_v1(const char *inbuf, struct mblock_oid_info *mbinfo)
 
     mbinfo->mb_oid = omf_mblk_id_v1(mbomf);
     mbinfo->mb_wlen = omf_mblk_wlen_v1(mbomf);
+    memset(&mbinfo->mb_csum, 0, sizeof(mbinfo->mb_csum));
 }
 
 static merr_t
@@ -557,6 +562,9 @@ omf_mblock_oid_unpack_latest(const char *inbuf, bool gclose, struct mblock_oid_i
 
     mbinfo->mb_oid = omf_mblk_id(mbomf);
     mbinfo->mb_wlen = omf_mblk_wlen(mbomf);
+    mbinfo->mb_csum.pg = omf_mblk_csum_pg(mbomf);
+    mbinfo->mb_csum.type = omf_mblk_csum_type(mbomf);
+    mbinfo->mb_csum.seed = omf_mblk_csum_seed(mbomf);
 
     crc = omf_mblk_crc(mbomf);
     crc32 = omf_mblock_oid_crc_get(mbomf);

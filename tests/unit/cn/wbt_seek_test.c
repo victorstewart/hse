@@ -159,6 +159,7 @@ start_get(const struct key *key, bool seek, bool reverse)
 static bool
 seek_check(void *tree, struct wbt_desc *desc, bool seek, bool reverse)
 {
+    const struct kvs_mblk_desc md = { .map_base = tree };
     struct kvs_ktuple kt;
     struct wbti *wbti;
     struct key key;
@@ -181,7 +182,7 @@ seek_check(void *tree, struct wbt_desc *desc, bool seek, bool reverse)
 
     kvs_ktuple_init_nohash(&kt, key.data, seek ? (int32_t)key.len : -(int32_t)key.len);
 
-    err = wbti_create(&wbti, tree, desc, &kt, reverse, false);
+    err = wbti_create(&wbti, &md, desc, &kt, reverse, false);
     if (err)
         return false;
 

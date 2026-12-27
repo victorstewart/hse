@@ -123,6 +123,7 @@ merr_t
 hbr_read_vgroup_cnt(const struct kvs_mblk_desc *hbd, uint32_t *nvgroups)
 {
     struct vgroup_map_omf *vgm_omf;
+    merr_t err;
 
     if (omf_hbh_vgmap_len_pg(hbd->map_base) == 0) {
         *nvgroups = 0;
@@ -130,6 +131,10 @@ hbr_read_vgroup_cnt(const struct kvs_mblk_desc *hbd, uint32_t *nvgroups)
     }
 
     vgm_omf = hbd->map_base + (omf_hbh_vgmap_off_pg(hbd->map_base) * PAGE_SIZE);
+
+    err = mblk_check(hbd, vgm_omf, omf_hbh_vgmap_len_pg(hbd->map_base) * PAGE_SIZE);
+    if (ev(err))
+        return err;
 
     if (!hblock_vgroup_map_valid(vgm_omf))
         return merr(EPROTO);
@@ -174,7 +179,7 @@ hbr_read_vgroup_map(const struct kvs_mblk_desc *hbd, struct vgmap *vgmap, bool *
     return 0;
 }
 
-void
+merr_t
 hbr_read_ptree(
     const struct kvs_mblk_desc *hbd,
     const struct wbt_desc *ptd,
@@ -185,6 +190,8 @@ hbr_read_ptree(
 
     *ptree = hbd->map_base + (ptd->wbd_first_page * PAGE_SIZE);
     *ptree_pgc = ptd->wbd_n_pages;
+
+    return mblk_check(hbd, *ptree, *ptree_pgc * PAGE_SIZE);
 }
 
 #if HSE_MOCKING

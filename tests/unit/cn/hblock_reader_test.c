@@ -229,7 +229,8 @@ MTF_DEFINE_UTEST_PREPOST(hblock_reader_test, t_hbr_read_ptree, test_pre, test_po
     err = hbr_read_ptree_region_desc(&mblk, &s);
     ASSERT_EQ(err, 0);
 
-    hbr_read_ptree(&mblk, &s, &ptree, &ptree_pgc);
+    err = hbr_read_ptree(&mblk, &s, &ptree, &ptree_pgc);
+    ASSERT_EQ(0, err);
     ASSERT_EQ(ptree, mblk.map_base + s.wbd_first_page * PAGE_SIZE);
     ASSERT_EQ(ptree_pgc, s.wbd_n_pages);
 }

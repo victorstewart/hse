@@ -28,6 +28,7 @@
 #include "cn_tree_internal.h"
 #include "kv_iterator.h"
 #include "kvset.h"
+#include "merge_val.h"
 #include "ptomb_list.h"
 #include "route.h"
 #include "spill.h"
@@ -44,46 +45,6 @@ kv_item_compare(const void *a, const void *b)
      * newest kvset to oldest kvset.
      */
     return key_obj_cmp(&item_a->kobj, &item_b->kobj);
-}
-
-/*
- * [HSE_REVISIT] direct read path allocates buffer. Performing direct reads into the buffer
- * in kvset builder without this is a future opportunity.
- */
-static merr_t
-get_direct_read_buf(uint len, bool aligned_voff, uint32_t *bufsz, void **buf)
-{
-    uint bufsz_min = len;
-
-    if (ev(len > HSE_KVS_VALUE_LEN_MAX)) {
-        assert(len <= HSE_KVS_VALUE_LEN_MAX);
-        return merr(EBUG);
-    }
-
-    /* If value offset is not page aligned then allocate one additional page to prevent a
-     * potential copy inside direct read function
-     */
-    if (!aligned_voff)
-        bufsz_min += PAGE_SIZE;
-
-    if (!(*buf) || *bufsz < bufsz_min) {
-        const uint vlen_max = HSE_KVS_VALUE_LEN_MAX;
-
-        *bufsz =
-            (len < vlen_max / 4) ? vlen_max / 4 : ((len < vlen_max / 2) ? vlen_max / 2 : vlen_max);
-
-        /* add an extra page if not aligned */
-        if (bufsz_min < *bufsz)
-            *bufsz += PAGE_SIZE;
-
-        free(*buf);
-
-        *buf = aligned_alloc(PAGE_SIZE, *bufsz);
-        if (!(*buf))
-            return merr(ENOMEM);
-    }
-
-    return 0;
 }
 
 struct spillctx {
@@ -207,10 +168,9 @@ cn_subspill(
     struct kvset_builder *child = NULL;
     struct key_obj prev_kobj = { 0 };
 
-    uint vlen, complen, omlen, direct_read_len;
+    struct merge_val val = { 0 };
+    uint direct_read_len;
     uint curr_klen HSE_MAYBE_UNUSED;
-    uint32_t bufsz = 0;
-    void *buf = NULL;
     merr_t err;
 
     uint64_t seq, emitted_seq = 0, emitted_seq_pt = 0;
@@ -343,38 +303,28 @@ cn_subspill(
         }
 
         while (!bg_val[sctx->curr->vctx.is_ptomb]) {
-            const void *vdata = NULL;
+            const void *vdata;
             bool should_emit = false;
             enum kmd_vtype vtype;
             uint32_t vbidx;
             uint32_t vboff;
             bool node_has_it;
-            bool direct;
 
             if (tstart > 0)
                 tstart = get_time_ns();
 
+            val.mv_vdata = NULL;
             if (!kvset_iter_next_vref(
-                    iter, &sctx->curr->vctx, &seq, &vtype, &vbidx, &vboff, &vdata, &vlen, &complen))
+                    iter, &sctx->curr->vctx, &seq, &vtype, &vbidx, &vboff, &val.mv_vdata,
+                    &val.mv_vlen, &val.mv_complen))
                 break;
 
-            omlen = (vtype == VTYPE_UCVAL) ? vlen : ((vtype == VTYPE_CVAL) ? complen : 0);
-
-            direct = omlen > direct_read_len;
-            if (direct) {
-                err = get_direct_read_buf(omlen, !(vboff % PAGE_SIZE), &bufsz, &buf);
-                if (err)
-                    break;
-
-                err = kvset_iter_next_val_direct(iter, vtype, vbidx, vboff, buf, omlen, bufsz);
-                vdata = buf;
-            } else {
-                err = kvset_iter_val_get(
-                    iter, &sctx->curr->vctx, vtype, vbidx, vboff, &vdata, &vlen, &complen);
-            }
-
+            err = merge_val_get(
+                iter, &sctx->curr->vctx, vtype, vbidx, vboff, direct_read_len, &val);
             if (err)
                 break;
+
+            vdata = val.mv_vdata;
 
             if (tstart > 0) {
                 uint64_t t = get_time_ns() - tstart;
@@ -435,11 +385,16 @@ cn_subspill(
                 if (w->cw_drop_tombs && HSE_CORE_IS_TOMB(vdata) && seq <= w->cw_horizon)
                     continue; /* skip value */
 
-                err = kvset_builder_add_val(child, &sctx->curr->kobj, vdata, vlen, seq, complen);
+                if (val.mv_lost)
+                    err = kvset_builder_add_lost_val(
+                        child, &sctx->curr->kobj, val.mv_vlen, seq, val.mv_complen);
+                else
+                    err = kvset_builder_add_val(
+                        child, &sctx->curr->kobj, vdata, val.mv_vlen, seq, val.mv_complen);
                 if (err)
                     break;
 
-                w->cw_stats.ms_val_bytes_out += complen ? complen : vlen;
+                w->cw_stats.ms_val_bytes_out += val.mv_complen ?: val.mv_vlen;
                 emitted_val = true;
                 if (HSE_CORE_IS_PTOMB(vdata))
                     emitted_seq_pt = seq;
@@ -536,7 +491,7 @@ out:
         sctx->pt_set = false;
 
     kvset_builder_destroy(child);
-    free(buf);
+    free(val.mv_buf);
 
     if (seqno_errcnt)
         log_warn("seqno errcnt %u", seqno_errcnt);

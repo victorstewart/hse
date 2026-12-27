@@ -381,8 +381,13 @@ tn_samp_update_incr(struct cn_tree_node *tn, struct kvset *kvset, bool force)
     if (!force && dgen <= tn->tn_update_incr_dgen)
         return false;
 
-    if (tn->tn_hlog)
-        hlog_union(tn->tn_hlog, kvset_get_hlog(kvset));
+    /* Estimates are a bit too low without it, which matters less than anything else. */
+    if (tn->tn_hlog) {
+        const uint8_t *hlog = kvset_get_hlog(kvset);
+
+        if (hlog)
+            hlog_union(tn->tn_hlog, hlog);
+    }
 
     kvset_stats_add(kvset_statsp(kvset), &tn->tn_ns.ns_kst);
 
@@ -1218,7 +1223,7 @@ cn_mget_first(struct cn_tree *tree, struct cn_mget *mg)
 }
 
 static void
-cn_mget_willneed(const void *ptr, size_t len, uintptr_t *last)
+cn_mget_willneed(const struct kvs_mblk_desc *md, const void *ptr, size_t len, uintptr_t *last)
 {
     const uintptr_t end = PAGE_ALIGN((uintptr_t)ptr + len);
     const uintptr_t addr = (uintptr_t)ptr & PAGE_MASK;
@@ -1228,6 +1233,7 @@ cn_mget_willneed(const void *ptr, size_t len, uintptr_t *last)
         return;
 
     *last = addr;
+    mblk_check_willneed(md, ptr);
     vbr_willneed(ptr, len);
 }
 
@@ -1249,7 +1255,7 @@ cn_mget_readahead_index(struct cn_tree *tree, struct cn_mget *mgv, uint mgc)
 
         for (bool more = cn_mget_first(tree, mg); more; more = cn_mget_next(tree, mg)) {
             if (mg->mg_walk.kw_addr)
-                cn_mget_willneed(mg->mg_walk.kw_addr, 1, &last);
+                cn_mget_willneed(mg->mg_walk.kw_md, mg->mg_walk.kw_addr, 1, &last);
         }
 
         if (cn_mget_first(tree, mg))
@@ -1270,7 +1276,7 @@ cn_mget_readahead_index(struct cn_tree *tree, struct cn_mget *mgv, uint mgc)
             if (res == KVSET_WALK_MISS)
                 continue;
 
-            cn_mget_willneed(mg->mg_walk.kw_addr, 1, &last);
+            cn_mget_willneed(mg->mg_walk.kw_md, mg->mg_walk.kw_addr, 1, &last);
             if (res == KVSET_WALK_MORE)
                 activev[n++] = mg;
         }
@@ -1289,8 +1295,12 @@ cn_mget_prefetch_index(struct cn_tree *tree, struct cn_mget *mgv, uint mgc)
     for (uint i = 0; i < mgc; i++) {
         struct cn_mget *mg = mgv + i;
 
-        for (bool more = cn_mget_first(tree, mg); more; more = cn_mget_next(tree, mg))
-            __builtin_prefetch(mg->mg_walk.kw_addr);
+        for (bool more = cn_mget_first(tree, mg); more; more = cn_mget_next(tree, mg)) {
+            if (mg->mg_walk.kw_addr) {
+                mblk_check_prefetch(mg->mg_walk.kw_md, mg->mg_walk.kw_addr);
+                __builtin_prefetch(mg->mg_walk.kw_addr);
+            }
+        }
     }
 }
 
@@ -1304,19 +1314,21 @@ cn_mget_readahead_vals(struct cn_mget *mgv, uint mgc, uint32_t vbufsz, bool medi
 
     for (uint i = 0; i < mgc; i++) {
         struct cn_mget *mg = mgv + i;
+        const struct kvs_mblk_desc *md;
         const void *addr;
         size_t len;
 
         if (mg->mg_mk->mk_err || mg->mg_mk->mk_res != FOUND_VAL)
             continue;
 
-        addr = kvset_val_addr(mg->mg_kvset, &mg->mg_vref, vbufsz, &len);
+        addr = kvset_val_addr(mg->mg_kvset, &mg->mg_vref, vbufsz, &len, &md);
         if (!addr)
             continue;
 
         if (media) {
-            cn_mget_willneed(addr, len, &last);
+            cn_mget_willneed(md, addr, len, &last);
         } else {
+            mblk_check_prefetch(md, addr);
             for (size_t off = 0; off < min_t(size_t, len, 4 * HSE_ACP_LINESIZE);
                  off += HSE_ACP_LINESIZE)
                 __builtin_prefetch(addr + off);

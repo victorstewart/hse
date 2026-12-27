@@ -12,6 +12,7 @@
 #include <sys/uio.h>
 
 #include <hse/error/merr.h>
+#include <hse/mpool/mpool_structs.h>
 #include <hse/util/compiler.h>
 
 #include "mclass.h"
@@ -96,6 +97,7 @@ struct mblock_filehdr {
  * @mblocksz:    mblock size
  * @fileid:      file identifier
  * @gclose:      was mpool gracefully closed in the prior instance
+ * @csum:        whether to store checksums of new mblocks
  */
 struct mblock_file_params {
     struct kmem_cache *rmcache;
@@ -106,6 +108,7 @@ struct mblock_file_params {
     size_t mblocksz;
     int fileid;
     bool gclose;
+    bool csum;
 };
 
 /**
@@ -151,10 +154,12 @@ struct mblock_rgn {
  *
  * @mb_oid:  mblock OID
  * @mb_wlen: mblock write length
+ * @mb_csum: where the checksums are
  */
 struct mblock_oid_info {
     uint64_t mb_oid;
     uint32_t mb_wlen;
+    struct mblock_csum_props mb_csum;
 };
 
 static HSE_ALWAYS_INLINE int
@@ -213,6 +218,15 @@ mblock_file_close(struct mblock_file *mbfp);
  */
 merr_t
 mblock_file_alloc(struct mblock_file *mbfp, uint32_t flags, int mbidc, uint64_t *mbidv);
+
+/**
+ * mblock_file_seal() - write the checksums of an mblock, see mpool_mblock_seal()
+ *
+ * @mbfp: mblock file handle
+ * @mbid: mblock id
+ */
+merr_t
+mblock_file_seal(struct mblock_file *mbfp, uint64_t mbid);
 
 /**
  * mblock_file_commit() - commit a vector of mblock objects
@@ -333,6 +347,12 @@ void
 mblock_file_written(struct mblock_file *mbfp);
 
 /**
+ * mblock_evict() - drop a range of an mblock from the page cache, see mpool_mblock_evict()
+ */
+merr_t
+mblock_evict(struct mblock_file *mbfp, uint64_t mbid, off_t off, size_t len);
+
+/**
  * mblock_file_find() - test mblock's existence and return props
  *
  * @mbfp:  mblock file handle
@@ -408,5 +428,31 @@ mblock_wlen_set(
     uint32_t wlen,
     bool prealloced,
     bool punched);
+
+/**
+ * mblock_csum_spoil() - give pages a wrong checksum, see mpool_mblock_spoil()
+ *
+ * @mbfp: mblock file handle
+ * @mbid: mblock ID
+ * @pg:   first page
+ * @cnt:  number of pages
+ */
+merr_t
+mblock_csum_spoil(struct mblock_file *mbfp, uint64_t mbid, uint32_t pg, uint32_t cnt);
+
+/**
+ * mblock_csum_inherit() - use the checksums of another mblock (used by mblock clone)
+ *
+ * The caller must have copied the table to the same place in this mblock.
+ *
+ * @mbfp: mblock file handle
+ * @mbid: mblock ID, not committed yet
+ * @csum: checksums of the other mblock
+ */
+merr_t
+mblock_csum_inherit(
+    struct mblock_file *mbfp,
+    uint64_t mbid,
+    const struct mblock_csum_props *csum);
 
 #endif /* MPOOL_MBLOCK_FILE_H */

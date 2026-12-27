@@ -37,6 +37,7 @@ enum mclass_id {
  * @mblocksz: mblock size
  * @filecnt:  number of files in an mclass fileset
  * @lazysync: sync the mblock data when committing an mblock, not in every write
+ * @csum:     store checksums of new mblocks
  * @path:     storage path
  */
 struct mclass_params {
@@ -44,6 +45,7 @@ struct mclass_params {
     size_t mblocksz;
     uint8_t filecnt;
     bool lazysync;
+    bool csum;
     char path[PATH_MAX];
 };
 
@@ -145,6 +147,14 @@ mclass_supports_directio(const struct media_class *mc);
  */
 bool
 mclass_lazysync(const struct media_class *mc);
+
+/**
+ * mclass_csum() - check whether to store checksums of new mblocks
+ *
+ * @mc: mclass handle
+ */
+bool
+mclass_csum(const struct media_class *mc);
 
 /**
  * mclass_to_mcid() - convert mclass to mclass ID
