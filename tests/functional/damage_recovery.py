@@ -20,7 +20,18 @@ import time
 import traceback
 
 
-def exercise(library, home, first, generation, phase, ready):
+def merging():
+    # sp3_comp_slice_cb names a worker immediately before entering cn_compact.
+    for path in Path('/proc/self/task').glob('*/comm'):
+        try:
+            if path.read_text().startswith(('hse_kv_', 'hse_kc_', 'hse_sp_')):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def exercise(library, home, first, generation, phase, ready, wal):
     lib = c.CDLL(str(library))
     if phase in ('write', 'merge', 'verify') and not hasattr(lib, 'hse_kvdb_damage_get'):
         raise RuntimeError('new library has no damage counters')
@@ -73,8 +84,11 @@ def exercise(library, home, first, generation, phase, ready):
     call('init', [ptr, size, ptr], None, *parameters(b'rest.enabled=false'))
     if first:
         call('kvdb_create', [ptr, size, ptr], home, 0, None)
+    # Without a WAL each sync forces an ingest. Give the scheduler four
+    # independent inputs per generation for compatibility and merge runs.
+    durability = b'durability.enabled=true' if wal else b'durability.enabled=false'
     call('kvdb_open', [ptr, size, ptr, ptr], home,
-         *parameters(b'durability.enabled=true', b'durability.buffer.size=256'), c.byref(db))
+         *parameters(durability, b'durability.buffer.size=256'), c.byref(db))
     if first:
         call('kvdb_kvs_create', [ptr, ptr, size, ptr], db, b'rows', 0, None)
     call('kvdb_kvs_open', [ptr, ptr, size, ptr, ptr], db, b'rows', 0, None, c.byref(kvs))
@@ -93,12 +107,12 @@ def exercise(library, home, first, generation, phase, ready):
                 call('kvdb_compact_status_get', [ptr, ptr], db, status)
                 if status[4]:
                     raise RuntimeError('compaction canceled')
-                if phase == 'merge' and status[3]:
+                if phase == 'merge' and status[3] and merging():
                     os.write(ready, b'M')
                     signal.pause()
                 if not status[3]:
                     break
-                time.sleep(0.01)
+                time.sleep(0.0002 if phase == 'merge' else 0.01)
             else:
                 raise TimeoutError('compaction')
             if phase == 'merge':
@@ -115,14 +129,14 @@ def exercise(library, home, first, generation, phase, ready):
     lib.hse_fini()
 
 
-def run(library, home, generation, phase, rng):
+def run(library, home, generation, phase, rng, wal=False):
     read, write = os.pipe()
     child = os.fork()
     if child == 0:
         os.close(read)
         signal.alarm(180)
         try:
-            exercise(library, os.fsencode(home), generation == 0, generation, phase, write)
+            exercise(library, os.fsencode(home), generation == 0, generation, phase, write, wal)
         except BaseException:
             traceback.print_exc()
             os._exit(1)
@@ -155,13 +169,13 @@ def main(old, new):
                 run(lib, home, generation, 'clean', rng)
             run(new, home, len(builds), 'verify', rng)
         print('round trips verified', flush=True)
-        home = Path(tmp, 'crash')
-        home.mkdir()
-        for g in range(50):
-            phase = 'merge' if g % 2 else 'write'
-            run(new, home, g, phase, rng)
-            print(f'interrupted {g + 1} during {phase}', flush=True)
-        run(new, home, 50, 'verify', rng)
+        for phase in ('write', 'merge'):
+            home = Path(tmp, phase)
+            home.mkdir()
+            for g in range(25):
+                run(new, home, g, phase, rng, wal=phase == 'write')
+                print(f'interrupted {g + 1} during {phase}', flush=True)
+            run(new, home, 25, 'verify', rng, wal=phase == 'write')
         print('50 reopens verified')
 
 

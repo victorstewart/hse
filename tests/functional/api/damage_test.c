@@ -22,7 +22,14 @@
 #include <hse/test/fixtures/kvs.h>
 #include <hse/test/mtf/framework.h>
 
+#include <hse/ikvdb/cn.h>
+#include <hse/ikvdb/kvs.h>
+
+#include "cn/cn_tree_internal.h"
+#include "cn/kvset_internal.h"
 #include "cn/omf.h"
+#include "kvdb/kvdb_kvs.h"
+#include "mpool/lib/mblock_file.h"
 
 enum row { GOOD, SMALL, COMPRESSED, LARGE, TABLE, LAST, ROWS };
 enum damage { VALUES, KEY_PAGE, FOOTER };
@@ -295,6 +302,88 @@ MTF_DEFINE_UTEST_PREPOST(damage_test, key_page, setup, teardown)
     verify(lcl_ti, 1u << SMALL);
     compact(lcl_ti, true);
     verify(lcl_ti, 1u << SMALL);
+}
+
+/* Use the live tree to identify a leaf. Obsolete blocks can still be present
+ * in the file after the first compaction.
+ */
+MTF_DEFINE_UTEST_PREPOST(damage_test, leaf_key_page, setup, teardown)
+{
+    const char *params[] = {
+        "durability.enabled=false", "csched_full_compact=true",
+        "csched_rspill_params=536871169", "csched_leaf_len_params=520",
+    };
+    struct cn_tree *tree;
+    struct cn_tree_node *tn;
+    struct hse_kvdb_damage_info counts;
+    char path[PATH_MAX + 32];
+    glob_t files = { 0 };
+    off_t off = -1;
+    void *lock;
+    int fd;
+    bool paused = false;
+
+    compact(lcl_ti, false);
+    tree = cn_get_tree(kvs_cn(((struct kvdb_kvs *)kvs)->kk_ikvs));
+    rmlock_rlock(&tree->ct_lock, &lock);
+    cn_tree_foreach_leaf(tn, tree) {
+        struct kvset_list_entry *le;
+
+        list_for_each_entry(le, &tn->tn_kvset_list, le_link) {
+            if (le->le_kvset->ks_st.kst_kblks) {
+                const struct kvset_kblk *kb = &le->le_kvset->ks_kblks[0];
+
+                off = (kb->kb_kblk_desc.mbid & MBID_BLOCK_MASK) * MPOOL_MBLOCK_SIZE_DEFAULT;
+                off += kb->kb_wbt_desc.wbd_first_page * PAGE_SIZE;
+                break;
+            }
+        }
+        if (off >= 0)
+            break;
+    }
+    rmlock_runlock(lock);
+    ASSERT_GE(off, 0);
+    ASSERT_EQ(0, hse_kvdb_close(db));
+    db = NULL;
+    snprintf(path, sizeof(path), "%s/capacity/mblock-data-*", mtf_kvdb_home);
+    ASSERT_EQ(0, glob(path, 0, NULL, &files));
+    ASSERT_EQ(1, files.gl_pathc);
+    fd = open(files.gl_pathv[0], O_RDWR | O_CLOEXEC);
+    globfree(&files);
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(flip(fd, off + 32));
+    ASSERT_EQ(0, fdatasync(fd));
+    ASSERT_EQ(0, close(fd));
+
+    ASSERT_EQ(0, hse_kvdb_open(mtf_kvdb_home, NELEM(params), params, &db));
+    ASSERT_EQ(0, hse_kvdb_kvs_open(db, "test", 0, NULL, &kvs));
+    tree = cn_get_tree(kvs_cn(((struct kvdb_kvs *)kvs)->kk_ikvs));
+    ASSERT_EQ(0, hse_kvs_put(kvs, 0, NULL, "a", 1, "new", 3));
+    ASSERT_EQ(0, hse_kvdb_sync(db, 0));
+    ASSERT_EQ(0, hse_kvdb_compact(db, HSE_KVDB_COMPACT_FULL));
+    for (int i = 0; i < 2000 && !paused; ++i) {
+        rmlock_rlock(&tree->ct_lock, &lock);
+        cn_tree_foreach_leaf(tn, tree)
+            paused |= tn->tn_damage_until_ns != 0;
+        rmlock_runlock(lock);
+        if (!paused)
+            usleep(10000);
+    }
+    ASSERT_TRUE(paused);
+    ASSERT_EQ(0, hse_kvs_put(kvs, 0, NULL, "b", 1, "later", 5));
+    ASSERT_EQ(0, hse_kvdb_sync(db, 0));
+    for (unsigned char k = 0; k < ROWS; k++) {
+        bool found;
+        size_t len;
+        hse_err_t err = hse_kvs_get(kvs, 0, NULL, &k, 1, &found, buf, sizeof(buf), &len);
+
+        if (err)
+            ASSERT_EQ(EBADMSG, hse_err_to_errno(err));
+        else
+            ASSERT_TRUE(matches(k, found, buf, len));
+    }
+    ASSERT_EQ(0, hse_kvdb_damage_get(db, &counts));
+    ASSERT_GT(counts.checksum, 0);
 }
 
 MTF_DEFINE_UTEST_PREPOST(damage_test, footer, setup, teardown)
