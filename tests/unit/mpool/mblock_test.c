@@ -396,7 +396,7 @@ MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_io, mpool_test_pre, mpool_test_post
     uint64_t mbid;
     merr_t err;
     int rc;
-    char *buf, *bufx, *badbuf;
+    char *buf, *badbuf;
     bool write = true;
     size_t mbsz = 32 << 20, wlen;
 
@@ -413,10 +413,8 @@ MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_io, mpool_test_pre, mpool_test_post
     rc = posix_memalign((void **)&buf, PAGE_SIZE, 2 * mbsz);
     ASSERT_EQ(0, rc);
 
-    /* Get a non-aligned buffer that is bigger than we need */
-    bufx = badbuf = malloc(2 * mbsz);
-    if ((ulong)badbuf & (PAGE_SIZE - 1)) /* make sure badbuf not aligned */
-        badbuf = (void *)((ulong)badbuf + 32);
+    /* malloc can return a page-aligned address. Force a misaligned first iovec. */
+    badbuf = buf + 1;
 
     /* Writes with bogus length should fail */
     write = true;
@@ -562,7 +560,6 @@ MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_io, mpool_test_pre, mpool_test_post
     mpool_destroy(mtf_kvdb_home, &tdparams);
 
     free(buf);
-    free(bufx);
 }
 
 MTF_DEFINE_UTEST_PREPOST(mblock_test, mblock_invalid_args, mpool_test_pre, mpool_test_post)
