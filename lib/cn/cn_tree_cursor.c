@@ -82,6 +82,7 @@ cn_kv_cmp_rev(const void *a_blob, const void *b_blob)
 MTF_STATIC merr_t
 cn_tree_kvset_refs(struct cn_tree_node *node, struct cn_level_cursor *lcur)
 {
+    const struct cn_cursor *cur = lcur->cnlc_cncur;
     struct table *tab = lcur->cnlc_kvref_tab;
     struct kvset_list_entry *le;
 
@@ -98,6 +99,20 @@ cn_tree_kvset_refs(struct cn_tree_node *node, struct cn_level_cursor *lcur)
 
         if (!lcur->cnlc_dgen_hi)
             lcur->cnlc_dgen_hi = dgen;
+        lcur->cnlc_dgen_lo = dgen;
+
+        /* Seeking above the prefix range can touch an unrelated damaged
+         * page before the cursor filters its first key. The cached minimum
+         * includes prefix tombstones, so none can cover this prefix either.
+         */
+        if (cur->cncur_pfxlen) {
+            const void *min_key;
+            uint16_t min_len;
+
+            kvset_minkey(kvset, &min_key, &min_len);
+            if (keycmp_prefix(cur->cncur_pfx, cur->cncur_pfxlen, min_key, min_len) < 0)
+                continue;
+        }
 
         k = table_append(tab);
         if (ev(!k))
@@ -105,8 +120,6 @@ cn_tree_kvset_refs(struct cn_tree_node *node, struct cn_level_cursor *lcur)
 
         kvset_get_ref(kvset);
         k->kvset = kvset;
-
-        lcur->cnlc_dgen_lo = dgen;
     }
 
     return 0;
@@ -334,6 +347,14 @@ cn_lcur_is_stray_ptomb(const struct cn_level_cursor *lcur, const struct cn_kv_it
     return key_obj_cmp(&item->kobj, &edge) < 0 && key_obj_cmp_prefix(&item->kobj, &edge) != 0;
 }
 
+static bool
+cn_lcur_last_forward(const struct cn_cursor *cur, const struct route_node *node)
+{
+    /* A matching edge may split the prefix across leaves. A greater one ends it. */
+    return route_node_islast(node) ||
+           (cur->cncur_pfxlen && route_node_keycmp_prefix(cur->cncur_pfx, cur->cncur_pfxlen, node) < 0);
+}
+
 static void
 cn_lcur_advance(struct cn_level_cursor *lcur)
 {
@@ -373,7 +394,7 @@ cn_lcur_advance(struct cn_level_cursor *lcur)
             if (!first_pass)
                 rtn_curr = route_node_next(rtn_curr);
 
-            lcur->cnlc_islast = route_node_islast(rtn_curr);
+            lcur->cnlc_islast = cn_lcur_last_forward(cncur, rtn_curr);
             rtn_ekey = rtn_curr;
         }
 
@@ -472,7 +493,7 @@ cn_tree_cursor_seek(struct cn_cursor *cur, const void *key, uint32_t len, struct
             if (!first_pass)
                 rtn_curr = route_node_next(rtn_curr);
 
-            lcur->cnlc_islast = route_node_islast(rtn_curr);
+            lcur->cnlc_islast = cn_lcur_last_forward(cur, rtn_curr);
             rtn_ekey = rtn_curr;
         }
 
