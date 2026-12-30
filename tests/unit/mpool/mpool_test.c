@@ -195,6 +195,9 @@ MTF_DEFINE_UTEST_PREPOST(mpool_test, mpool_ocd_test, mpool_test_pre, mpool_test_
     exists = mclass_files_exist(tcparams.mclass[HSE_MCLASS_CAPACITY].path);
     ASSERT_EQ(false, exists);
 
+    /* A previous test may have removed the collection's staging directory. */
+    rc = make_staging_path();
+    ASSERT_TRUE(rc == 0 || errno == EEXIST);
     setup_mclass(HSE_MCLASS_STAGING);
 
     err = mpool_create(mtf_kvdb_home, &tcparams);
