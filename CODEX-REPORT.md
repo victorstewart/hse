@@ -1,6 +1,6 @@
 # Damage handling
 
-**Result — partly done.** 101/101 unit and 24/24 functional tests passed, including all 124 existing tests. Both version round trips and 50 interruptions passed. Real damage affects every value sharing a bad page. Cost measured in seven alternating pairs per value size. XFS was unavailable.
+**Result — partly done.** 101/101 unit and 24/24 functional tests passed, including all 124 existing tests. Both version round trips and 50 interruptions passed. Real damage affects every value sharing a bad page. Cost measured in seven alternating pairs per value size. The separate XFS run also lost access to 41 untouched rows.
 
 HSE branch `codex/hse-damage`, base `8ff27ebc14ae1ce70a5023cedb0f6bed2117ac00`, last implementation `4cd2c570`. Unchanged comparison `7ff596da`. Disposable Arch Linux ARM guest, 6 virtual CPUs, 24 GiB, virtual disk with 504 GiB ext4 filesystem, 8 GiB shared memory, 4096-byte pages, Linux 7.1.3-appledev aarch64, GCC 16.1.1, Meson 1.11.1, Ninja 1.13.2. Mimalloc 3.5.1 via per-process preload, checked with `LD_PRELOAD="$mi" ldd /usr/bin/true`.
 
@@ -10,13 +10,34 @@ HSE branch `codex/hse-damage`, base `8ff27ebc14ae1ce70a5023cedb0f6bed2117ac00`, 
 2. **Done**, `bd26f5f6`. Damage in key compaction, key/value compaction and split avoids the global health error. The tree lock protects a ten-minute leaf deadline. Scheduler work still proceeds for promised splits and joins. Spill errors stay fatal. Unsupported spoil becomes EBADMSG. The earlier general health path predates this change. The damaging interaction with EBADMSG and the unsupported-spoil case first appear at `8ff27ebc` on 2026-12-27. A test injects EBADMSG at split, checks the pause, reads, writes and syncs. The additional real leaf fixture also passed.
 3. **Done**, `5edb7e29`. Public counters read the five existing per-pool atomics. A combined counter samples logs at 1–100 and multiples of 1024. The registry remembers 256 media pages, so a displaced page can count again. Memory errors count each observation. A poll can straddle increments. These are the semantics of `lib/mpool/lib/damage.c:57–122` and `damage.h:16` at base. Retain bounded storage and document this qualification unless lifetime uniqueness is required.
 4. **Partial**, `ef016119`. Added table boundaries, damage counts across reopen, mapped verification and forced cache expiry, disabled checksums, retry and loss decisions, private pages and rollover, clone and punch coverage. The functional fixture alters its own closed files, with separate value, table, key and footer cases. It assumes default block size, one capacity file, a recognizable literal prefix and independent ingests. Footer damage can prevent opening the store (`lib/cn/vblock_reader.c`), so this case checks refusal at open. It cannot run row operations in that state. The key case exercises file damage separately from the injected split. All of these cases passed.
-5. **Partial.** Private mounts in an otherwise idle, disposable guest, with a fresh 2 GiB image per build and configuration. Btrfs tools 7.0. The kernel has Btrfs but no XFS or matching XFS module. No tests on physical drives.
+5. **Partial.** Private mounts in an otherwise idle, disposable guest, with a fresh 2 GiB image per build and configuration. Btrfs tools 7.0. The ARM guest lacked XFS. The x86-64 follow-up used XFS. No tests on physical drives.
 
 | Filesystem | 7ff596da, six targets | 8ff27ebc and 4cd2c570, six targets each | Row 7, old / base / candidate | After full compaction, base and candidate |
 |---|---|---|---|---|
 | Btrfs | 6 SIGBUS (135) | 6 EBADMSG (74) | SIGBUS / EBADMSG / EBADMSG | Write and reopen OK, 47 read errors |
 | Btrfs with +C | 6 WRONG BYTES, NO ERROR | 6 EBADMSG (74) | right / EBADMSG / EBADMSG | Write and reopen OK, 47 read errors |
-| XFS | unrun | unrun | unrun | unrun |
+| XFS | 6 WRONG BYTES, NO ERROR | base unrun, candidate 6 EBADMSG (74) | right / unrun / EBADMSG | Candidate write and reopen OK, 47 read errors |
+
+### XFS follow-up, 2027-01-01 UTC
+
+Compared release builds of `7ff596da` and `3cf443fc` (code through
+`4cd2c570`) with Clang 23.1.7, io_uring and mimalloc 3.5.1 on Linux
+x86-64 in an offline guest with 8 vCPUs and 8 GiB. Each build had a
+fresh 2 GiB memory-backed XFS image. After loading 20,000 values,
+the helper flipped one bit in each stored copy of rows 11, 222, 3333,
+4444, 5555 and 6666 while the filesystem was unmounted.
+
+The unchanged build silently returned wrong bytes at all six targets.
+The candidate returned EBADMSG for all six and for untouched control
+row 7. Full compaction, a write at key 20000 and sync finished. After
+unmount and remount a fresh reader verified that write and all original
+keys. It returned 19,953 correct originals, no wrong bytes or missing
+keys, and 47 EBADMSG results in ranges 6–13, 218–225, 3331–3338,
+4437–4444, 5550–5556 and 6662–6669. The strict check exited 8 because
+41 untouched values were unreadable. The one-row requirement remains
+open.
+
+### Page sharing
 
 The six-row expectation **failed**. Each bit flip landed on a page shared with intact values. For the packed 600-byte rows, row 7 starts at byte 4200 and the flipped byte of row 11 is at 6609. Both are on page 1. On both builds using checksums, row 0 was right. After compaction every read outside the six pages was byte-exact. All 41 extra failures were EBADMSG, with no incorrect bytes returned. The same 47 errors occurred in all four scans. A page CRC cannot establish which individual bytes are good, and Btrfs can refuse the whole page. Keep failing closed. Recommend specifying page-level loss or separately designing recovery from another copy if single-row isolation is essential. No format change or weaker test.
 
