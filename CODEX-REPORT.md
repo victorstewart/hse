@@ -637,3 +637,14 @@ while n<7:
 ```
 
 </details>
+
+## packed value recovery limits · 2027-01-01
+
+An offline array model reproduced the observed packed layout. Six pages
+intersected 47 rows, including 21,480 bytes from 41 other values. With six
+independent 4 KiB parity pages the model recovered all 20,001 values,
+including the six targets. It cannot identify precisely which six rows
+should return errors when only page failures are known. Modeled metadata
+and redundancy cost 0.307% of this block versus 0.102% for its checksum
+table. This exceeds the approximate space target. Legacy offsets worked
+in memory. No stored format, production code or hardware changed.
