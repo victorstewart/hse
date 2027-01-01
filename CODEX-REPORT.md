@@ -648,3 +648,30 @@ should return errors when only page failures are known. Modeled metadata
 and redundancy cost 0.307% of this block versus 0.102% for its checksum
 table. This exceeds the approximate space target. Legacy offsets worked
 in memory. No stored format, production code or hardware changed.
+
+## Mapping large page counts · 2027-01-01
+
+On HSE `33fa2d38`, the checksum table test already fills and reads the largest table. A separate offline test of `mblk_mmap()` with assertions disabled found three failures in six synthetic property sets. All counts below use 4 KiB pages. The fixture supplies the allocation and write lengths and assigns the table position to the real property field in the same way as the writer. It substitutes the mapping operations and never opens a database.
+
+| Allocated / written | Descriptor returned | Table pages observed / expected |
+| --- | --- | --- |
+| 8184 / 8184 | 8184 / 8184 | 8 / 8 |
+| 65472 / 65472 | 65472 / 65472 | 64 / 64 |
+| 65536 / 65472 | 0 / 65472 | 64 / 64 |
+| 65535 / 65535 | 65535 / 65535 | 65 / 65 |
+| 65536 / 65536 | 0 / 0 | 0 / 65 |
+| 261888 / 261888 | 65280 / 65280 | 64 / 256 |
+
+Preallocating 256 MiB can require 65,536 allocation pages even when the written pages and table fit. The descriptor's 16-bit lengths date to `1b9fede9` (2022-10-24). The 16-bit checksum table position was added in `8ff27ebc` (2026-12-27). Widening only the descriptor would leave the table position unresolved. Large-block support remains unverified through the storage path. No format or production change was made.
+
+An expanded test compared twelve mappings. Eight failed on the control.
+Widening both in-memory lengths and refusing a table inside the written
+data passed all twelve with and without assertions. The check allowed
+a later table for shortened blocks. It did not exercise actual disk I/O.
+
+The persistent first-page field is still 16 bits. Deriving it from
+current length is ambiguous after a tail punch. A sweep across 261,633
+page-aligned sizes showed the first unrepresentable data length at
+65,601 total pages. At 1 GiB a cap of 65,535 data pages would leave
+196,353 usable pages unavailable. Withhold the mapping patch pending
+a compatible writer and recovery solution. No layout or capacity change.
