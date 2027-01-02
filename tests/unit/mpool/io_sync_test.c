@@ -6,11 +6,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <hse/error/merr.h>
@@ -379,6 +381,8 @@ MTF_DEFINE_UTEST_PREPOST(io_sync_test, preallocation, mpool_pre, mpool_post)
 {
     const char *namev[] = { "allocated", "nospace", "sparse" };
     const size_t capacity = 8 * MB;
+    struct rlimit saved, limited;
+    struct sigaction ignore = { .sa_handler = SIG_IGN }, original;
     struct mpool_file *file;
     struct stat st;
     struct mpool *mp;
@@ -423,8 +427,16 @@ MTF_DEFINE_UTEST_PREPOST(io_sync_test, preallocation, mpool_pre, mpool_post)
         ASSERT_EQ(0, merr_errno(err));
     }
 
-    /* The size of the file cannot be set. */
+    /* XFS can represent SSIZE_MAX. Force a real EFBIG in this process. */
+    ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &saved));
+    limited = saved;
+    limited.rlim_cur = capacity;
+    ASSERT_EQ(0, sigemptyset(&ignore.sa_mask));
+    ASSERT_EQ(0, sigaction(SIGXFSZ, &ignore, &original));
+    ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &limited));
     err = mpool_file_open(mp, HSE_MCLASS_CAPACITY, "large", O_RDWR, SSIZE_MAX, true, &file);
+    ASSERT_EQ(0, setrlimit(RLIMIT_FSIZE, &saved));
+    ASSERT_EQ(0, sigaction(SIGXFSZ, &original, NULL));
     ASSERT_EQ(EFBIG, merr_errno(err));
     snprintf(path, sizeof(path), "%s/large", capacity_path);
     ASSERT_EQ(-1, access(path, F_OK));
