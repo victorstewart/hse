@@ -98,7 +98,8 @@ damage_page(struct mtf_test_info *lcl_ti, unsigned char *page)
     ASSERT_EQ(0, mprotect(page, PAGE_SIZE, PROT_READ));
 }
 
-MTF_DEFINE_UTEST(test, mblk_check_mapped_pages)
+static void
+check_mapped_pages(struct mtf_test_info *lcl_ti, bool prealloc)
 {
     const enum hse_mclass mc = HSE_MCLASS_CAPACITY;
     struct mpool_cparams cp = { 0 };
@@ -109,6 +110,9 @@ MTF_DEFINE_UTEST(test, mblk_check_mapped_pages)
     size_t n;
 
     mpool_cparams_defaults(&cp);
+    /* At 4 KiB per page the allocation needs 17 bits, even for two pages of data. */
+    if (prealloc)
+        cp.mclass[mc].mblocksz = 256 * MiB;
     n = snprintf(
         cp.mclass[mc].path, PATH_MAX, "%s/%s", mtf_kvdb_home, MPOOL_CAPACITY_MCLASS_DEFAULT_PATH);
     ASSERT_LT(n, PATH_MAX);
@@ -125,10 +129,13 @@ MTF_DEFINE_UTEST(test, mblk_check_mapped_pages)
 
         rp.csum_disable = disabled;
         ASSERT_EQ(0, mpool_open(mtf_kvdb_home, &rp, O_RDWR, &mp));
-        ASSERT_EQ(0, mpool_mblock_alloc(mp, mc, 0, &mbid, NULL));
+        ASSERT_EQ(
+            0, mpool_mblock_alloc(mp, mc, prealloc ? MPOOL_MBLOCK_PREALLOC : 0, &mbid, NULL));
         ASSERT_EQ(0, mpool_mblock_write(mp, mbid, &iov, 1));
         ASSERT_EQ(0, mpool_mblock_commit(mp, mbid));
         ASSERT_EQ(0, mblk_mmap(mp, mbid, &md));
+        ASSERT_EQ(sizeof(data), mblk_wlen(&md));
+        ASSERT_EQ(prealloc ? cp.mclass[mc].mblocksz : sizeof(data), mblk_alen(&md));
         ASSERT_NE(NULL, md.verify);
         ASSERT_EQ(!disabled, md.verify->mv_tblpgc);
         base = md.map_base;
@@ -168,6 +175,16 @@ MTF_DEFINE_UTEST(test, mblk_check_mapped_pages)
         ASSERT_EQ(0, mpool_close(mp));
     }
     ASSERT_EQ(0, mpool_destroy(mtf_kvdb_home, &dp));
+}
+
+MTF_DEFINE_UTEST(test, mblk_check_mapped_pages)
+{
+    check_mapped_pages(lcl_ti, false);
+}
+
+MTF_DEFINE_UTEST(test, mblk_check_large_preallocation)
+{
+    check_mapped_pages(lcl_ti, true);
 }
 
 MTF_DEFINE_UTEST_PREPOST(test, t_cn_mb_est_typical_kblock, pre, post)

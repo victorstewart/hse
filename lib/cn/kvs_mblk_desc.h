@@ -78,7 +78,7 @@ extern uint64_t mblk_verify_ttl;
 struct kvs_mblk_desc {
     void *map_base;      // memory mapped address of mblock
     uint64_t mbid;       // mblock id
-    uint16_t alen_pages; // allocated length of mblock, in 4K pages
+    uint32_t alen_pages; // allocated length of mblock, in 4K pages
     uint16_t wlen_pages; // written length of mblock, in 4K pages
     uint16_t ra_pages;   // max readahead pages
     uint8_t mclass;      // media class
