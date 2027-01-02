@@ -675,3 +675,56 @@ page-aligned sizes showed the first unrepresentable data length at
 65,601 total pages. At 1 GiB a cap of 65,535 data pages would leave
 196,353 usable pages unavailable. Withhold the mapping patch pending
 a compatible writer and recovery solution. No layout or capacity change.
+
+## Real preallocated blocks on XFS · 2027-01-02
+
+The allocation count can be fixed independently of the writer's table
+position. A preallocated 256 MiB mblock needs 65,536 allocation pages,
+even with just two data pages and a representable table. The original
+asserting build stopped at kvs_mblk_desc.c:102. The release test read
+zero bytes of allocation instead of 268,435,456. Widen only alen_pages
+in the internal descriptor. The regression checks the allocation and
+written lengths, mapped content and damage behavior with checksums both
+enabled and disabled. All nine cases in cn_mblock_test then passed with
+and without assertions.
+
+The separate sparse-file test expected the filesystem to refuse
+SSIZE_MAX. XFS accepted that size with zero blocks allocated. Limiting
+the file size in the test process provoked a real EFBIG. Restore the
+original limit and signal disposition before checking the error and the
+removal of the failed file. All six io_sync_test cases passed.
+
+Linux x86_64 7.4.0-6-cachyos-server, XFS, 4 KiB pages, GCC 16.2.1,
+Meson 1.13.1, pinned subprojects from the wrap cache and mimalloc 3.5.1.
+Run from the parent of src with mi pointing to the absolute path of
+libmimalloc.so. Scratch and source were unprivileged.
+
+~~~sh
+export HSE_TEST_RUNNER_DIR="$PWD/final-tests"
+mkdir -p "$HSE_TEST_RUNNER_DIR"
+OPTS="-Dcli=false -Dtools=disabled -Dbindings=none -Ddocs=disabled -Dpmem=disabled -Dio-uring=enabled -Dtests=true"
+CC=gcc meson setup b src --buildtype=debugoptimized $OPTS -Dc_args="-include sys/sysinfo.h" --wrap-mode=nodownload
+ninja -C b -j8
+meson test -C b --no-rebuild --wrapper "env LD_PRELOAD=$mi MIMALLOC_SHOW_STATS=1" --verbose io_sync_test cn_mblock_test
+# Ok 2, Fail 0
+CC=gcc meson setup r src --buildtype=release $OPTS -Dc_args="-include sys/sysinfo.h" --wrap-mode=nodownload
+ninja -C r -j4 tests/unit/cn_mblock_test
+meson test -C r --no-rebuild --wrapper "env LD_PRELOAD=$mi MIMALLOC_SHOW_STATS=1" --verbose cn_mblock_test
+# Ok 1, Fail 0
+meson test -C b --no-rebuild --wrapper "env LD_PRELOAD=$mi" --no-suite unit --num-processes 3
+# Ok 24, Fail 0
+meson test -C b --no-rebuild --wrapper "env LD_PRELOAD=$mi" --suite unit --num-processes 4
+# Ok 101, Fail 0
+~~~
+
+Before fixing the size test the unit run passed 100 of 101. The first
+functional run passed 23 of 24. In read_model_test.nodes1 the scheduler
+asserted that the leaf allocation was nonnegative at csched_sp3.c:1038.
+The isolated unmodified control passed and the final full run passed.
+The size-test change touches another executable. The initial accounting
+failure remains unexplained. No scheduler change is included.
+
+The 16-bit written length and on-disk checksum position remain separate
+limits. No change to the file format, writer or recovery, and no claim
+of general large-block support. Isolation of damaged rows in a shared
+page and the earlier hardware and performance gaps remain open.
